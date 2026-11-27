@@ -11,7 +11,7 @@ const INTERNAL_SERVER_ERROR_MESSAGE = 'Internal server error';
  * Catches all errors thrown in the request pipeline and formats them
  * into consistent HTTP responses. Registered last, after all routes.
  *
- * Error handling priority (see docs/VALIDATION_ERROR_HANDLING.md):
+ * Error handling priority (see docs/ARCHITECTURE.md):
  * 1. AppError instances — use their statusCode and status
  * 2. ZodError — converted to a ValidationError (400)
  * 3. Generic Error objects — honor err.statusCode if set, else 500;
