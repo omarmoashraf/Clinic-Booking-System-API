@@ -120,7 +120,10 @@ Login
 
 ## Business Rules
 
-- A patient cannot book a slot that is not currently `AVAILABLE`.
+- A patient cannot book a slot that is not currently `AVAILABLE`, that has already started, or that belongs to a deactivated doctor.
+- A doctor cannot create a slot that has already started (clinic time).
+- Deactivated doctors are hidden from the public directory and their availability.
+- An admin cannot deactivate their own account.
 - A doctor cannot have overlapping availability slots. A slot may end exactly when the next begins; otherwise two slots on the same date overlap when `newStart < existingEnd` and `newEnd > existingStart`.
 - A slot can have only one non-cancelled appointment at a time. Cancelled appointments remain as history and a later appointment may reuse the released slot.
 - A patient can only cancel their own appointments.

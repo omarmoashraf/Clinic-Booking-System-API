@@ -1,6 +1,7 @@
 import * as availabilityRepo from '../repositories/availability.repository.js';
 import * as doctorRepo from '../repositories/doctor.repository.js';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../errors/AppError.js';
+import { hasSlotStarted } from '../utils/clinic-time.js';
 
 /**
  * Public shape of a slot per docs/API.md: { id, date, startTime, endTime }.
@@ -25,7 +26,7 @@ const toPublicSlot = (slot) => ({
  * database query, never by post-filtering rows in JavaScript.
  */
 export const listAvailableSlots = async ({ doctorId, from, to }) => {
-  const doctor = await doctorRepo.findById(doctorId);
+  const doctor = await doctorRepo.findActiveById(doctorId);
   if (!doctor) {
     throw new NotFoundError('Doctor');
   }
@@ -61,6 +62,12 @@ export const createSlot = async (userId, { date, startTime, endTime }) => {
   if (endTime.getTime() <= startTime.getTime()) {
     throw new ValidationError('Invalid time range', [
       { field: 'endTime', message: 'endTime must be after startTime' },
+    ]);
+  }
+
+  if (hasSlotStarted({ date, start_time: startTime })) {
+    throw new ValidationError('Invalid slot date', [
+      { field: 'date', message: 'The slot must start in the future (clinic time)' },
     ]);
   }
 

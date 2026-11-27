@@ -77,6 +77,23 @@ export const slotEndInstant = (slot) => {
 };
 
 /**
+ * The instant a slot starts in the clinic timezone.
+ * `slot` is an availability row (date + start_time in the stored conventions).
+ */
+export const slotStartInstant = (slot) => {
+  const [year, month, day] = slot.date.toISOString().slice(0, 10).split('-').map(Number);
+  const [hour, minute] = slot.start_time.toISOString().slice(11, 16).split(':').map(Number);
+  return clinicWallClockToInstant({ year, month, day, hour, minute });
+};
+
+/**
+ * Whether a slot has already started in clinic time. Slots that have
+ * started can no longer be created or booked.
+ */
+export const hasSlotStarted = (slot, now = new Date()) =>
+  slotStartInstant(slot).getTime() <= now.getTime();
+
+/**
  * Whether an appointment's slot has fully elapsed in clinic time.
  * Used by the appointment state machine: past appointments are immutable
  * except for a doctor marking their own CONFIRMED appointment COMPLETED.

@@ -5,7 +5,7 @@ import * as availabilityRepo from '../repositories/availability.repository.js';
 import * as patientRepo from '../repositories/patient.repository.js';
 import * as doctorRepo from '../repositories/doctor.repository.js';
 import { ConflictError, ForbiddenError, NotFoundError } from '../errors/AppError.js';
-import { isSlotPast } from '../utils/clinic-time.js';
+import { hasSlotStarted, isSlotPast } from '../utils/clinic-time.js';
 
 /**
  * Appointment lifecycle state machine (docs/API.md):
@@ -79,6 +79,17 @@ export const book = async (userId, { availabilityId, notes }) => {
   const slot = await availabilityRepo.findById(availabilityId);
   if (!slot) {
     throw new NotFoundError('Availability');
+  }
+
+  // A deactivated doctor is hidden from the public directory, so their
+  // slots are treated as not found as well.
+  const doctor = await doctorRepo.findActiveById(slot.doctor_id);
+  if (!doctor) {
+    throw new NotFoundError('Availability');
+  }
+
+  if (hasSlotStarted(slot)) {
+    throw new ConflictError('Cannot book a slot that has already started');
   }
 
   try {

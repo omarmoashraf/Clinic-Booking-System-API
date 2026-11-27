@@ -33,7 +33,7 @@ export const list = async ({page, limit, specialty}) =>{
 };
 
 export const getById = async (id) => {
-    const doctor = await doctorRepo.findById(id);
+    const doctor = await doctorRepo.findActiveById(id);
     if(!doctor){
         throw new NotFoundError('Doctor');
     }

@@ -38,7 +38,11 @@ export const findMany = async (
 ) => {
   const skip = (page - 1) * limit;
 
-  const where = specialty ? { specialty: buildSpecialtyWhere(specialty) } : {};
+  // Deactivated doctors are hidden from the public directory.
+  const where = {
+    user: { is_active: true },
+    ...(specialty && { specialty: buildSpecialtyWhere(specialty) }),
+  };
 
   const [doctors, total] = await Promise.all([
     client.doctor.findMany({
@@ -58,12 +62,13 @@ export const findMany = async (
 };
 
 /**
- * Doctor detail with its specialty and the owner's display name.
- * Used by the public detail endpoint.
+ * Doctor detail with its specialty and the owner's display name, only if
+ * the doctor's account is active. Used by the public endpoints (detail,
+ * availability) and by booking, so a deactivated doctor is "not found".
  */
-export const findById = (id, client = prisma) => {
-  return client.doctor.findUnique({
-    where: { id },
+export const findActiveById = (id, client = prisma) => {
+  return client.doctor.findFirst({
+    where: { id, user: { is_active: true } },
     include: publicInclude,
   });
 };

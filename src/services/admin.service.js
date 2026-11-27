@@ -3,7 +3,7 @@ import * as userRepo from '../repositories/user.repository.js';
 import * as refreshTokenRepo from '../repositories/refresh-token.repository.js';
 import * as appointmentRepo from '../repositories/appointment.repository.js';
 import { toPublicAppointment } from './appointments.service.js';
-import { NotFoundError } from '../errors/AppError.js';
+import { ForbiddenError, NotFoundError } from '../errors/AppError.js';
 
 const mapUser = (user) => ({
   id: user.id,
@@ -39,8 +39,14 @@ export const listUsers = async ({ page = 1, limit = 10, role, isActive }) => {
 /**
  * Update user account details (fullName, phone, isActive).
  * If isActive is set to false, all active refresh tokens for the user are revoked.
+ * An admin can never deactivate their own account, so the system cannot be
+ * left without an active admin by accident.
  */
-export const updateUser = async (id, { fullName, phone, isActive }) => {
+export const updateUser = async (id, { fullName, phone, isActive }, actorId) => {
+  if (isActive === false && id === actorId) {
+    throw new ForbiddenError('You cannot deactivate your own account');
+  }
+
   const existingUser = await userRepo.findUserById(id);
   if (!existingUser) {
     throw new NotFoundError('User');

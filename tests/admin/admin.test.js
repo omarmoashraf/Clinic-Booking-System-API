@@ -174,4 +174,36 @@ describe('Admin Module Endpoints', () => {
       assert.equal(res.status, 403);
     });
   });
+
+  describe('PATCH /api/v1/admin/users/:id — self-deactivation guard', () => {
+    it('rejects an ADMIN deactivating their own account with 403 and keeps it active', async () => {
+      const admin = await createAdmin();
+
+      const res = await request(app)
+        .patch(`/api/v1/admin/users/${admin.userId}`)
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ isActive: false });
+
+      assert.equal(res.status, 403);
+      const row = await prisma.user.findUnique({ where: { id: admin.userId } });
+      assert.equal(row.is_active, true, 'the admin account must stay active');
+
+      const stillWorks = await request(app)
+        .get('/api/v1/admin/users')
+        .set('Authorization', `Bearer ${admin.accessToken}`);
+      assert.equal(stillWorks.status, 200, 'the admin session must keep working');
+    });
+
+    it('still lets an ADMIN update other fields on their own account', async () => {
+      const admin = await createAdmin();
+
+      const res = await request(app)
+        .patch(`/api/v1/admin/users/${admin.userId}`)
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .send({ fullName: 'Renamed Admin', isActive: true });
+
+      assert.equal(res.status, 200);
+      assert.equal(res.body.data.fullName, 'Renamed Admin');
+    });
+  });
 });

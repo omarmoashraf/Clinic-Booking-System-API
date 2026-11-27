@@ -487,3 +487,64 @@ describe('database CHECK constraint (end_time > start_time)', () => {
     assert.equal(rows.length, 0, 'invalid intervals must never be persisted');
   });
 });
+
+/** Clinic-local "today" (YYYY-MM-DD in Africa/Cairo), independent of the machine timezone. */
+const cairoToday = () =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+
+const addDays = (dateStr, days) => {
+  const d = new Date(`${dateStr}T00:00:00.000Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+};
+
+describe('past slots (Africa/Cairo clinic time)', () => {
+  it('rejects creating a slot on a date that has already passed with 400 and persists nothing', async () => {
+    const doctor = await createDoctorAccount(spec.id, 'Dr. PastSlot');
+    const doctorId = (await doctorRowFor(doctor.userId)).id;
+    const yesterday = addDays(cairoToday(), -1);
+
+    const response = await createRequest(
+      { date: yesterday, startTime: '09:00', endTime: '10:00' },
+      doctor.accessToken
+    );
+
+    assert.equal(response.status, 400);
+    assert.equal(response.body.status, 'validation_error');
+    assert.ok(response.body.errors.some((e) => e.field === 'date'), 'the error points at the date field');
+    assert.equal(await prisma.availability.count({ where: { doctor_id: doctorId } }), 0);
+  });
+
+  it('still accepts a slot on a future date (control case)', async () => {
+    const doctor = await createDoctorAccount(spec.id, 'Dr. FutureSlot');
+
+    const response = await createRequest(
+      { date: addDays(cairoToday(), 2), startTime: '09:00', endTime: '10:00' },
+      doctor.accessToken
+    );
+
+    assert.equal(response.status, 201);
+  });
+});
+
+describe('deactivated doctors (public availability)', () => {
+  it('returns 404 for the availability of a deactivated doctor', async () => {
+    const doctor = await createDoctorAccount(spec.id, 'Dr. DeactivatedSlots');
+    const doctorId = (await doctorRowFor(doctor.userId)).id;
+    await seedSlot(doctorId, '2030-10-01', '09:00', '10:00');
+
+    const before = await listRequest(doctorId);
+    assert.equal(before.status, 200);
+    assert.equal(before.body.data.length, 1);
+
+    await prisma.user.update({ where: { id: doctor.userId }, data: { is_active: false } });
+
+    const response = await listRequest(doctorId);
+    assert.equal(response.status, 404);
+  });
+});

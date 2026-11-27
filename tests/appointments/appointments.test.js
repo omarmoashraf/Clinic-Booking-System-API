@@ -1007,3 +1007,36 @@ describe('database partial unique index (double-booking backstop)', () => {
     assert.equal(rows.filter((r) => r.status !== 'CANCELLED').length, 1);
   });
 });
+
+describe('booking rules for past slots and deactivated doctors', () => {
+  it('rejects booking an AVAILABLE slot that has already passed with 409', async () => {
+    const doctor = await createDoctorAccount(spec.id, 'Dr. PastBooking');
+    const patient = await createPatientAccount('Pat PastBooking');
+    const doctorId = (await doctorRowFor(doctor.userId)).id;
+    const slot = await seedSlot(doctorId, PAST_DATE, '09:00', '10:00');
+
+    const response = await bookRequest({ availabilityId: slot.id }, patient.accessToken);
+
+    assert.equal(response.status, 409);
+    assert.equal(response.body.status, 'conflict');
+    const slotRow = await prisma.availability.findUnique({ where: { id: slot.id } });
+    assert.equal(slotRow.status, 'AVAILABLE', 'the past slot must not be claimed');
+    assert.equal(await prisma.appointment.count({ where: { availability_id: slot.id } }), 0);
+  });
+
+  it('returns 404 when booking a slot of a deactivated doctor and leaves the slot untouched', async () => {
+    const doctor = await createDoctorAccount(spec.id, 'Dr. DeactivatedBooking');
+    const patient = await createPatientAccount('Pat DeactivatedBooking');
+    const doctorId = (await doctorRowFor(doctor.userId)).id;
+    const slot = await seedSlot(doctorId, FUTURE_DATE, '09:00', '10:00');
+
+    await prisma.user.update({ where: { id: doctor.userId }, data: { is_active: false } });
+
+    const response = await bookRequest({ availabilityId: slot.id }, patient.accessToken);
+
+    assert.equal(response.status, 404);
+    const slotRow = await prisma.availability.findUnique({ where: { id: slot.id } });
+    assert.equal(slotRow.status, 'AVAILABLE');
+    assert.equal(await prisma.appointment.count({ where: { availability_id: slot.id } }), 0);
+  });
+});

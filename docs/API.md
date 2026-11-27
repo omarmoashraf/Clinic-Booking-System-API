@@ -251,6 +251,8 @@ Authentication: Public
 
 Query params: `page`, `limit`, `specialty` (specialty name or id, optional)
 
+Doctors whose account has been deactivated are excluded from the list and from `meta.total`.
+
 The `specialty` filter matches a specialty id, or a specialty name case-insensitively; an unknown specialty yields an empty page, not an error.
 
 Response `200`: paginated list of `{ id, fullName, specialty, bio }`.
@@ -278,7 +280,7 @@ Authentication: Public
 
 Response `200`: `{ "status": "success", "data": { "id", "fullName", "specialty", "bio" } }`.
 
-Errors: `400` malformed UUID, `404` doctor not found.
+Errors: `400` malformed UUID, `404` doctor not found or the doctor's account is deactivated.
 
 ### PATCH /doctors/me
 
@@ -428,7 +430,7 @@ Response `200`: array of `{ id, date, startTime, endTime }`, ordered by date the
 
 A doctor with no matching available slots returns `"data": []`, not an error.
 
-Errors: `400` malformed `doctorId` UUID or invalid `from`/`to` dates, `404` the doctor does not exist.
+Errors: `400` malformed `doctorId` UUID or invalid `from`/`to` dates, `404` the doctor does not exist or the doctor's account is deactivated.
 
 ### POST /doctors/me/availability
 
@@ -445,7 +447,7 @@ Request:
 
 Response `201`: the created slot (`{ id, date, startTime, endTime }`) in the same shape as the listing above.
 
-Errors: `401` unauthenticated, `403` non-DOCTOR, `400` validation failure (including an inverted or zero-length interval), `404` the authenticated DOCTOR has no Doctor profile row, `409` overlaps an existing slot.
+Errors: `401` unauthenticated, `403` non-DOCTOR, `400` validation failure (including an inverted or zero-length interval, or a slot that has already started in clinic time), `404` the authenticated DOCTOR has no Doctor profile row, `409` overlaps an existing slot.
 
 Scheduling uses the clinic timezone `Africa/Cairo`. Slots are individual local date/time intervals; adjacent slots are allowed. For the same doctor and date, an attempted slot overlaps when `newStart < existingEnd` and `newEnd > existingStart`; the service rejects it with `409`. Identical times on different dates, and identical slots owned by different doctors, are both allowed. The overlap check is service-level; the database independently enforces only `end_time > start_time` via a `CHECK` constraint, so two truly concurrent create requests for an overlapping slot could both pass the service check (a documented tradeoff of this milestone).
 
@@ -519,7 +521,7 @@ Response `201`: the created appointment.
 }
 ```
 
-Errors: `401` unauthenticated, `403` non-PATIENT, `400` validation failure, `404` the slot does not exist, `409` the slot is no longer `AVAILABLE` (`"Appointment slot is already booked"`).
+Errors: `401` unauthenticated, `403` non-PATIENT, `400` validation failure, `404` the slot does not exist or belongs to a deactivated doctor, `409` the slot is no longer `AVAILABLE` (`"Appointment slot is already booked"`) or has already started in clinic time (`"Cannot book a slot that has already started"`).
 
 ### GET /appointments/me
 
@@ -594,7 +596,9 @@ Authentication: Required — Role: ADMIN
 
 Validation: `fullName` (optional string), `phone` (optional string), `isActive` (optional boolean)
 
-This endpoint manages existing patient and doctor accounts only. There is no admin-account creation API; inactive users cannot log in or make protected requests.
+This endpoint manages existing patient and doctor accounts only. There is no admin-account creation API; inactive users cannot log in or make protected requests. Deactivating an account revokes all of its refresh tokens.
+
+Errors: `400` validation failure, `401` unauthenticated, `403` non-admin, or an admin trying to deactivate their own account (`"You cannot deactivate your own account"`), `404` user not found.
 
 ### GET /admin/appointments
 

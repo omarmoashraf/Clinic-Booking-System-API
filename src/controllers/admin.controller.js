@@ -15,7 +15,7 @@ export const getUsers = async (req, res, next) => {
 
 export const updateUser = async (req, res, next) => {
   try {
-    const user = await adminService.updateUser(req.params.id, req.body);
+    const user = await adminService.updateUser(req.params.id, req.body, req.user.id);
     res.json({
       status: 'success',
       data: user,

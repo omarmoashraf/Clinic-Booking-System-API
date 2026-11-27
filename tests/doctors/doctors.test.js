@@ -395,3 +395,36 @@ describe('doctor profile ownership', () => {
     assert.equal(rowAfter.bio, null, 'targeted doctor profile must remain unchanged');
   });
 });
+
+describe('deactivated doctors are hidden from the public directory', () => {
+  it('excludes a deactivated doctor from GET /doctors (rows and total) and 404s the detail', async () => {
+    const probe = await createSpecialty(`Deactivated Probe ${randomUUID()}`);
+    const activeId = await registerDoctor('Dr. Still Active', probe.id);
+    const inactive = await createDoctorAccount(probe.id, 'Dr. Deactivated');
+    const inactiveDoctorId = (await doctorRowFor(inactive.userId)).id;
+    const activeDoctorId = (await doctorRowFor(activeId)).id;
+
+    await prisma.user.update({ where: { id: inactive.userId }, data: { is_active: false } });
+
+    const list = await listRequest({ specialty: probe.id });
+    assert.equal(list.status, 200);
+    assert.deepEqual(list.body.data.map((d) => d.id), [activeDoctorId]);
+    assert.equal(list.body.meta.total, 1, 'the total must not count deactivated doctors');
+
+    const detail = await getByIdRequest(inactiveDoctorId);
+    assert.equal(detail.status, 404);
+  });
+
+  it('shows the doctor again once the account is reactivated', async () => {
+    const probe = await createSpecialty(`Reactivated Probe ${randomUUID()}`);
+    const doctor = await createDoctorAccount(probe.id, 'Dr. Reactivated');
+    const doctorId = (await doctorRowFor(doctor.userId)).id;
+
+    await prisma.user.update({ where: { id: doctor.userId }, data: { is_active: false } });
+    await prisma.user.update({ where: { id: doctor.userId }, data: { is_active: true } });
+
+    const list = await listRequest({ specialty: probe.id });
+    assert.deepEqual(list.body.data.map((d) => d.id), [doctorId]);
+    assert.equal((await getByIdRequest(doctorId)).status, 200);
+  });
+});
