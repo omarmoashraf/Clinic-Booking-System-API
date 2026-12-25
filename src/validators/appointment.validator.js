@@ -1,64 +1,39 @@
 import { z } from 'zod';
+import { idParams, pagination, uuid } from './common.js';
 
 /**
- * Validators for Appointment endpoints
- *
- * Each validator defines the schema for:
- * - body: Request body validation
- * - params: URL parameters validation
- * - query: Query string validation
- *
- * These are used with the validate() middleware in routes.
- *
- * Structural validity only: the status enum here rejects garbage values,
- * while transition legality (e.g. PENDING → CONFIRMED is allowed but
- * COMPLETED → PENDING is not) is business logic owned by the service.
+ * Structural validation only: these enums reject unknown values, while
+ * whether a transition is legal for this actor, appointment state and time
+ * is decided by the appointment service.
  */
 
-// Helper: UUID validation
-const uuidSchema = z.string().uuid('Invalid UUID format');
-
-const appointmentStatusSchema = z.enum(['PENDING', 'CONFIRMED', 'COMPLETED', 'CANCELLED'], {
-  message: 'status must be one of PENDING, CONFIRMED, COMPLETED, CANCELLED',
-});
-
-// BOOK slot: POST /appointments
-// The patient is derived from req.user; only the target slot and an optional
-// note are client-supplied.
 export const createAppointmentSchema = {
   body: z.object({
-    availabilityId: uuidSchema,
+    availabilityId: uuid('availabilityId'),
     notes: z.string().trim().max(1000, 'notes must not exceed 1000 characters').optional(),
   }),
 };
 
-// LIST own appointments: GET /appointments/me
 export const listAppointmentsSchema = {
   query: z.object({
-    page: z.coerce.number().int().min(1).default(1),
-
-    limit: z.coerce.number().int().min(1).max(100).default(10),
-
-    status: appointmentStatusSchema.optional(),
+    ...pagination,
+    status: z
+      .enum(['PENDING', 'CONFIRMED', 'COMPLETED', 'CANCELLED', 'EXPIRED', 'NO_SHOW'])
+      .optional(),
   }),
 };
 
-// READ one appointment: GET /appointments/:id
 export const getAppointmentSchema = {
-  params: z.object({
-    id: uuidSchema,
-  }),
+  params: idParams,
 };
 
-// UPDATE status: PATCH /appointments/:id/status
-// PENDING cannot be requested (appointments start as PENDING when booked).
+// PENDING is never requested (bookings start PENDING) and EXPIRED is set only
+// by the maintenance job.
 export const updateAppointmentStatusSchema = {
-  params: z.object({
-    id: uuidSchema,
-  }),
+  params: idParams,
   body: z.object({
-    status: z.enum(['CONFIRMED', 'CANCELLED', 'COMPLETED'], {
-      message: 'status must be one of CONFIRMED, CANCELLED, COMPLETED',
+    status: z.enum(['CONFIRMED', 'CANCELLED', 'COMPLETED', 'NO_SHOW'], {
+      message: 'status must be one of CONFIRMED, CANCELLED, COMPLETED, NO_SHOW',
     }),
   }),
 };

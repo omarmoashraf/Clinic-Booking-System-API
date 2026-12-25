@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { setupTestDatabase, teardownTestDatabase, prisma } from '../helpers/db.js';
+import request from 'supertest';
+import app from '../../src/app.js';
 import {
   createAuthenticatedUser,
+  extractRefreshToken,
   generateRefreshTokenValue,
   insertRefreshToken,
   refreshRequest,
+  refreshSetCookie,
   registerUser,
   sha256,
 } from '../helpers/auth.js';
@@ -22,8 +26,10 @@ describe('POST /api/v1/auth/refresh', () => {
     assert.equal(first.body.status, 'success');
 
     const data = first.body.data;
-    assert.deepEqual(Object.keys(data).sort(), ['accessToken', 'refreshToken', 'user']);
+    assert.deepEqual(Object.keys(data).sort(), ['accessToken', 'user']);
     assert.equal(data.user.id, user.userId);
+    data.refreshToken = extractRefreshToken(first);
+    assert.ok(data.refreshToken, 'the rotated token arrives in the Set-Cookie header');
     assert.notEqual(data.refreshToken, user.refreshToken, 'a new refresh token must be issued');
     assert.ok(data.accessToken.length > 0);
 
@@ -50,7 +56,7 @@ describe('POST /api/v1/auth/refresh', () => {
     const user = await createAuthenticatedUser();
     const rotation = await refreshRequest(user.refreshToken);
     assert.equal(rotation.status, 200);
-    const rotatedToken = rotation.body.data.refreshToken;
+    const rotatedToken = extractRefreshToken(rotation);
 
     // Presenting the already-rotated token is treated as possible theft.
     const reuse = await refreshRequest(user.refreshToken);
@@ -105,6 +111,54 @@ describe('POST /api/v1/auth/refresh', () => {
   it('rejects an unknown refresh token with 401', async () => {
     const response = await refreshRequest(generateRefreshTokenValue());
 
+    assert.equal(response.status, 401);
+    assert.equal(response.body.message, 'Invalid refresh token');
+  });
+
+  it('ignores a refresh token sent in the JSON body: only the cookie counts', async () => {
+    const user = await createAuthenticatedUser();
+
+    const response = await request(app)
+      .post('/api/v1/auth/refresh')
+      .send({ refreshToken: user.refreshToken });
+
+    assert.equal(response.status, 401);
+  });
+
+  it('clears the cookie when a refresh is rejected', async () => {
+    const response = await refreshRequest(generateRefreshTokenValue());
+
+    assert.equal(response.status, 401);
+    assert.match(refreshSetCookie(response), /Expires=Thu, 01 Jan 1970/);
+  });
+
+  it('keeps the family absolute expiry: rotation never extends the session', async () => {
+    const user = await createAuthenticatedUser();
+    const original = await prisma.refreshToken.findUnique({
+      where: { token_hash: sha256(user.refreshToken) },
+    });
+
+    const rotation = await refreshRequest(user.refreshToken);
+    assert.equal(rotation.status, 200);
+
+    const replacement = await prisma.refreshToken.findUnique({
+      where: { token_hash: sha256(extractRefreshToken(rotation)) },
+    });
+    assert.equal(replacement.expires_at.getTime(), original.expires_at.getTime());
+  });
+
+  it('ends the session at the family deadline even if the latest token is fresh', async () => {
+    const user = await createAuthenticatedUser();
+    const rotation = await refreshRequest(user.refreshToken);
+    const latest = extractRefreshToken(rotation);
+
+    // Move the whole family's deadline into the past.
+    await prisma.refreshToken.updateMany({
+      where: { user_id: user.userId },
+      data: { expires_at: new Date(Date.now() - 1000) },
+    });
+
+    const response = await refreshRequest(latest);
     assert.equal(response.status, 401);
     assert.equal(response.body.message, 'Invalid refresh token');
   });

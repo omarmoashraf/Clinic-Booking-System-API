@@ -1,52 +1,18 @@
 import { z } from 'zod';
+import { dateOnly, fullName, phone } from './common.js';
 
-/**
- * Validators for Patient endpoints
- *
- * Each validator defines the schema for:
- * - body: Request body validation
- * - params: URL parameters validation
- * - query: Query string validation
- *
- * These are used with the validate() middleware in routes.
- */
+const EARLIEST_BIRTH_YEAR = 1900;
 
-// Date-of-birth is a date-only value (Patient.date_of_birth is a DATE column),
-// so the API accepts exactly YYYY-MM-DD. It is parsed to a Date at UTC midnight,
-// which round-trips through the DATE column without timezone drift regardless
-// of the server's local timezone.
-const dateOfBirthSchema = z
-  .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/, 'dateOfBirth must use the YYYY-MM-DD format')
-  .refine((value) => {
-    const [year, month, day] = value.split('-').map(Number);
-    const date = new Date(Date.UTC(year, month - 1, day));
-    return (
-      date.getUTCFullYear() === year &&
-      date.getUTCMonth() === month - 1 &&
-      date.getUTCDate() === day
-    );
-  }, 'dateOfBirth must be a real calendar date')
-  .transform((value) => {
-    const [year, month, day] = value.split('-').map(Number);
-    return new Date(Date.UTC(year, month - 1, day));
-  });
+const dateOfBirth = dateOnly('dateOfBirth').refine(
+  (date) => date.getUTCFullYear() >= EARLIEST_BIRTH_YEAR && date.getTime() <= Date.now(),
+  `dateOfBirth must be between ${EARLIEST_BIRTH_YEAR}-01-01 and today`
+);
 
-// UPDATE own patient profile: PATCH /patients/me
-// Partial update: every field is optional and unknown fields are stripped.
-export const updatePatientSchema = z.object({
+// Partial update: every field is optional; unknown fields are stripped.
+export const updatePatientSchema = {
   body: z.object({
-    fullName: z
-      .string()
-      .trim()
-      .min(1, 'fullName must not be empty')
-      .max(150, 'fullName must not exceed 150 characters')
-      .optional(),
-    phone: z
-      .string()
-      .trim()
-      .max(30, 'phone must not exceed 30 characters')
-      .optional(),
-    dateOfBirth: dateOfBirthSchema.optional(),
+    fullName: fullName.optional(),
+    phone: phone.optional(),
+    dateOfBirth: dateOfBirth.optional(),
   }),
-});
+};

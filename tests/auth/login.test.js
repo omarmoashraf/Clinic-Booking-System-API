@@ -3,7 +3,9 @@ import { after, before, describe, it } from 'node:test';
 import { setupTestDatabase, teardownTestDatabase, prisma } from '../helpers/db.js';
 import {
   TEST_PASSWORD,
+  extractRefreshToken,
   loginRequest,
+  refreshSetCookie,
   registerUser,
   uniqueEmail,
 } from '../helpers/auth.js';
@@ -24,11 +26,21 @@ describe('POST /api/v1/auth/login', () => {
     assert.equal(response.body.status, 'success');
 
     const data = response.body.data;
-    // Response contract: accessToken + refreshToken + user.
-    assert.deepEqual(Object.keys(data).sort(), ['accessToken', 'refreshToken', 'user']);
+    // Response contract: accessToken + user in the body; the refresh token
+    // never appears in the body, only in the HttpOnly cookie.
+    assert.deepEqual(Object.keys(data).sort(), ['accessToken', 'user']);
     assert.equal(typeof data.accessToken, 'string');
-    assert.match(data.refreshToken, /^[0-9a-f]{96}$/, 'refresh token is a 96-char hex string');
     assert.deepEqual(Object.keys(data.user).sort(), ['id', 'role']);
+
+    const refreshToken = extractRefreshToken(response);
+    assert.match(refreshToken, /^[0-9a-f]{96}$/, 'refresh token is a 96-char hex string');
+    const cookie = refreshSetCookie(response);
+    assert.match(cookie, /; HttpOnly/);
+    assert.match(cookie, /; SameSite=Strict/);
+    assert.match(cookie, /; Path=\/api\/v1\/auth/);
+    assert.match(cookie, /; Max-Age=2592000/, 'cookie lives as long as the session (30d)');
+    // Tests run with NODE_ENV=test, where Secure is off unless configured.
+    assert.doesNotMatch(cookie, /; Secure/);
 
     // A refresh token row was persisted for this user.
     const storedTokens = await prisma.refreshToken.findMany({
@@ -49,6 +61,15 @@ describe('POST /api/v1/auth/login', () => {
     // The failed attempt is recorded for the lockout policy.
     const user = await prisma.user.findUnique({ where: { email: body.email } });
     assert.equal(user.failed_login_count, 1);
+  });
+
+  it('normalizes the email: mixed case and surrounding spaces log in to the same account', async () => {
+    const email = uniqueEmail('casing');
+    await registerUser({ email });
+
+    const response = await loginRequest(`  ${email.toUpperCase()} `, TEST_PASSWORD);
+
+    assert.equal(response.status, 200);
   });
 
   it('rejects an unknown email with the identical generic 401', async () => {

@@ -1,28 +1,25 @@
 /**
- * Base application error class.
- * All custom errors inherit from this and should specify a statusCode.
+ * Application error hierarchy.
+ *
+ * Every error carries an HTTP status (`statusCode`) and a stable,
+ * machine-readable `code`. The central error middleware serializes `code`
+ * into the response's `status` field (docs/API.md → "Error response"), so
+ * clients branch on `body.status` exactly as they branch on 'success'.
  */
 export class AppError extends Error {
-  constructor(message, statusCode = 500, status = 'error') {
+  constructor(message, statusCode = 500, code = 'internal_error') {
     super(message);
-    this.statusCode = statusCode;
-    this.status = status;
     this.name = this.constructor.name;
-
-    // Maintains proper stack trace for where our error was thrown (only available on V8)
-    if (Error.captureStackTrace) {
-      Error.captureStackTrace(this, this.constructor);
-    }
+    this.statusCode = statusCode;
+    this.code = code;
   }
 }
 
-/**
- * 400 Bad Request — request validation failed
- */
+/** 400 — request failed schema or business validation. */
 export class ValidationError extends AppError {
-  constructor(message = 'Request validation failed', errors = null) {
+  constructor(message = 'Request validation failed', errors = undefined) {
     super(message, 400, 'validation_error');
-    this.errors = errors; // Optional: array of detailed validation errors
+    this.errors = errors;
   }
 
   static fromZodError(error) {
@@ -31,64 +28,49 @@ export class ValidationError extends AppError {
       message: issue.message,
       code: issue.code,
     }));
-
     return new ValidationError('Request validation failed', issues);
   }
 }
 
-/**
- * 404 Not Found
- */
-export class NotFoundError extends AppError {
-  constructor(resource = 'Requested resource') {
-    super(`${resource} not found`, 404, 'not_found');
-    this.resource = resource;
+/** 400 — malformed request that is not a schema violation (e.g. invalid JSON). */
+export class BadRequestError extends AppError {
+  constructor(message = 'Bad request') {
+    super(message, 400, 'bad_request');
   }
 }
 
-/**
- * 401 Unauthorized — authentication failed or missing
- */
+/** 401 — authentication missing or invalid. */
 export class UnauthorizedError extends AppError {
   constructor(message = 'Unauthorized') {
     super(message, 401, 'unauthorized');
   }
 }
 
-/**
- * 403 Forbidden — authentication succeeded but user lacks permission
- */
+/** 403 — authenticated, but not allowed to perform this action. */
 export class ForbiddenError extends AppError {
   constructor(message = 'Access forbidden') {
     super(message, 403, 'forbidden');
   }
 }
 
-/**
- * 409 Conflict — resource already exists or business rule violated
- */
+/** 404 — resource (or route) does not exist. */
+export class NotFoundError extends AppError {
+  constructor(resource = 'Requested resource') {
+    super(`${resource} not found`, 404, 'not_found');
+  }
+}
+
+/** 409 — conflicts with current state or a uniqueness/business rule. */
 export class ConflictError extends AppError {
   constructor(message = 'Conflict') {
     super(message, 409, 'conflict');
   }
 }
 
-/**
- * 422 Unprocessable Entity — request is well-formed but contains semantic errors
- */
-export class UnprocessableEntityError extends AppError {
-  constructor(message = 'Unprocessable entity') {
-    super(message, 422, 'unprocessable_entity');
+/** 429 — rate limit exceeded. `retryAfterSeconds` becomes the Retry-After header. */
+export class TooManyRequestsError extends AppError {
+  constructor(retryAfterSeconds, message = 'Too many requests. Please try again later.') {
+    super(message, 429, 'rate_limited');
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
-
-/**
- * 500 Internal Server Error — unexpected server error
- */
-export class InternalServerError extends AppError {
-  constructor(message = 'Internal server error') {
-    super(message, 500, 'internal_error');
-  }
-}
-
-

@@ -1,47 +1,52 @@
 import config from '../config/index.js';
+import logger from '../lib/logger.js';
 import prisma from '../lib/prisma.js';
 import * as userRepo from '../repositories/user.repository.js';
 import { hashPassword } from '../utils/hash.js';
 
 /**
- * Local-only bootstrap script for creating an ADMIN account.
+ * Bootstrap an ADMIN account from ADMIN_EMAIL, ADMIN_PASSWORD and
+ * ADMIN_FULL_NAME. Admins are never created over HTTP.
  *
- * Never exposed as an HTTP endpoint. Reads credentials from the environment:
- *   ADMIN_EMAIL, ADMIN_PASSWORD, ADMIN_FULL_NAME
+ * Refuses NODE_ENV=production unless ALLOW_ADMIN_BOOTSTRAP=true is also set,
+ * so creating the first production admin is a deliberate, one-off act
+ * (README → "Create the first admin").
  *
  * Usage: npm run create-admin
  */
-const { ADMIN_EMAIL, ADMIN_PASSWORD, ADMIN_FULL_NAME } = process.env;
+const { ADMIN_EMAIL, ADMIN_PASSWORD, ADMIN_FULL_NAME, ALLOW_ADMIN_BOOTSTRAP } = process.env;
 
-if (config.env.isProd) {
-  console.error('create-admin is a local bootstrap script and refuses to run in production.');
+const fail = (message) => {
+  logger.error(message);
   process.exit(1);
-}
+};
 
+if (config.env.isProd && ALLOW_ADMIN_BOOTSTRAP !== 'true') {
+  fail('Refusing to run in production without ALLOW_ADMIN_BOOTSTRAP=true.');
+}
 if (!ADMIN_EMAIL || !ADMIN_PASSWORD || !ADMIN_FULL_NAME) {
-  console.error('ADMIN_EMAIL, ADMIN_PASSWORD, and ADMIN_FULL_NAME must be set in the environment.');
-  process.exit(1);
+  fail('ADMIN_EMAIL, ADMIN_PASSWORD and ADMIN_FULL_NAME must be set.');
 }
+if (ADMIN_PASSWORD.length < 12) {
+  fail('ADMIN_PASSWORD must be at least 12 characters.');
+}
+
+const email = ADMIN_EMAIL.trim().toLowerCase();
 
 try {
-  const existing = await userRepo.findUserByEmail(ADMIN_EMAIL.toLowerCase().trim());
-  if (existing) {
-    console.error(`An account with email ${ADMIN_EMAIL} already exists.`);
-    process.exit(1);
+  if (await userRepo.findUserByEmail(email)) {
+    fail(`An account with email ${email} already exists.`);
   }
-
-  const passwordHash = await hashPassword(ADMIN_PASSWORD);
   const admin = await userRepo.createUser({
-    email: ADMIN_EMAIL.toLowerCase().trim(),
-    password_hash: passwordHash,
+    email,
+    password_hash: await hashPassword(ADMIN_PASSWORD),
     full_name: ADMIN_FULL_NAME,
     role: 'ADMIN',
   });
-
-  console.log(`Admin account created: ${admin.email} (${admin.role})`);
+  logger.info({ email: admin.email }, 'Admin account created');
 } catch (error) {
-  console.error('Failed to create admin account:', error);
-  process.exit(1);
+  logger.error({ err: error }, 'Failed to create admin account');
+  process.exitCode = 1;
 } finally {
   await prisma.$disconnect();
 }

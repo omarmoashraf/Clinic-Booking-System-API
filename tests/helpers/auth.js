@@ -4,6 +4,8 @@
  * Small, focused helpers shared by the auth integration tests:
  * - fire requests at the real Express app with supertest
  * - create users/tokens directly through the API where possible
+ * - the refresh token travels in the HttpOnly `refresh_token` cookie, so the
+ *   helpers read it from Set-Cookie and send it back as a Cookie header
  * - a few low-level utilities for cases the API cannot produce
  *   (expired refresh tokens, expired access tokens)
  */
@@ -18,8 +20,7 @@ import { hashPassword } from '../../src/utils/hash.js';
 export const TEST_PASSWORD = 'Password123!';
 
 /** Unique email per call so tests never depend on each other's data. */
-export const uniqueEmail = (prefix = 'user') =>
-  `${prefix}.${crypto.randomUUID()}@test.example`;
+export const uniqueEmail = (prefix = 'user') => `${prefix}.${crypto.randomUUID()}@test.example`;
 
 /** Mirrors the service's hashing of raw refresh tokens (sha256 hex). */
 export const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
@@ -34,11 +35,27 @@ export const registerRequest = (body) => request(app).post(`${BASE}/register`).s
 export const loginRequest = (email, password) =>
   request(app).post(`${BASE}/login`).send({ email, password });
 
-export const refreshRequest = (refreshToken) =>
-  request(app).post(`${BASE}/refresh`).send({ refreshToken });
+export const REFRESH_COOKIE = 'refresh_token';
 
-export const logoutRequest = (accessToken, refreshToken) =>
-  request(app).post(`${BASE}/logout`).send({ refreshToken }).auth(accessToken, { type: 'bearer' });
+/** The refresh_token Set-Cookie header of a response, or undefined. */
+export const refreshSetCookie = (response) =>
+  (response.headers['set-cookie'] ?? []).find((cookie) => cookie.startsWith(`${REFRESH_COOKIE}=`));
+
+/** The raw refresh token value set by a response, or undefined. */
+export const extractRefreshToken = (response) => {
+  const cookie = refreshSetCookie(response);
+  const value = cookie?.split(';')[0].slice(REFRESH_COOKIE.length + 1);
+  return value ? decodeURIComponent(value) : undefined;
+};
+
+const withRefreshCookie = (req, refreshToken) =>
+  refreshToken === undefined ? req : req.set('Cookie', `${REFRESH_COOKIE}=${refreshToken}`);
+
+export const refreshRequest = (refreshToken) =>
+  withRefreshCookie(request(app).post(`${BASE}/refresh`), refreshToken);
+
+export const logoutRequest = (refreshToken) =>
+  withRefreshCookie(request(app).post(`${BASE}/logout`), refreshToken);
 
 /**
  * Register through the API and return `{ email, password, response }`.
@@ -56,11 +73,22 @@ export async function registerUser(overrides = {}) {
   return { body, response };
 }
 
-/** Register + login through the API; returns credentials plus both tokens. */
-export async function createAuthenticatedUser(roleOverrides = {}) {
+/**
+ * Register + login through the API; returns credentials plus both tokens.
+ * Doctors are verified directly in the database unless `verified: false`,
+ * because most suites need a publicly visible doctor and admin verification
+ * is covered by its own tests.
+ */
+export async function createAuthenticatedUser({ verified = true, ...roleOverrides } = {}) {
   const { body, response } = await registerUser(roleOverrides);
   if (response.status !== 201) {
     throw new Error(`test setup: registration failed: ${JSON.stringify(response.body)}`);
+  }
+  if (body.role === 'DOCTOR' && verified) {
+    await prisma.doctor.update({
+      where: { user_id: response.body.data.id },
+      data: { verified_at: new Date() },
+    });
   }
 
   const loginResponse = await loginRequest(body.email, body.password);
@@ -74,7 +102,7 @@ export async function createAuthenticatedUser(roleOverrides = {}) {
     password: body.password,
     role: response.body.data.role,
     accessToken: loginResponse.body.data.accessToken,
-    refreshToken: loginResponse.body.data.refreshToken,
+    refreshToken: extractRefreshToken(loginResponse),
   };
 }
 
@@ -115,7 +143,7 @@ export async function createAdmin() {
     password: TEST_PASSWORD,
     role: 'ADMIN',
     accessToken: loginResponse.body.data.accessToken,
-    refreshToken: loginResponse.body.data.refreshToken,
+    refreshToken: extractRefreshToken(loginResponse),
   };
 }
 
@@ -143,5 +171,17 @@ export async function insertRefreshToken({ userId, expiresAt }) {
  * without waiting for a real token lifetime to elapse.
  */
 export function generateExpiredAccessToken(user) {
-  return jwt.sign({ sub: user.id, role: user.role }, config.jwt.secret, { expiresIn: '-1h' });
+  return signAccessToken(user, { expiresIn: '-1h' });
+}
+
+/** Sign an access token like the app does; `overrides` replace sign options. */
+export function signAccessToken(user, overrides = {}, secret = config.jwt.secret) {
+  return jwt.sign({ role: user.role }, secret, {
+    algorithm: 'HS256',
+    issuer: config.jwt.issuer,
+    audience: config.jwt.audience,
+    subject: user.id,
+    expiresIn: '15m',
+    ...overrides,
+  });
 }

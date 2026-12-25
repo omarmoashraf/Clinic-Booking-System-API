@@ -1,97 +1,118 @@
 import { ZodError } from 'zod';
 import config from '../config/index.js';
 import { AppError, ValidationError } from '../errors/AppError.js';
-import { Prisma } from '../generated/prisma/client.ts';
+import {
+  isCheckViolation,
+  isExclusionViolation,
+  isForeignKeyViolation,
+  isRecordNotFound,
+  isUniqueViolation,
+} from '../lib/db-errors.js';
 
-const INTERNAL_SERVER_ERROR_MESSAGE = 'Internal server error';
+const INTERNAL_ERROR = {
+  statusCode: 500,
+  code: 'internal_error',
+  message: 'Internal server error',
+};
+
+// body-parser / Express errors carry a `type`; map the ones clients can cause.
+const HTTP_PARSER_ERRORS = {
+  'entity.parse.failed': { statusCode: 400, code: 'bad_request', message: 'Malformed JSON body' },
+  'entity.too.large': {
+    statusCode: 413,
+    code: 'payload_too_large',
+    message: 'Request body too large',
+  },
+  'encoding.unsupported': {
+    statusCode: 415,
+    code: 'unsupported_media_type',
+    message: 'Unsupported content encoding',
+  },
+};
 
 /**
- * Centralized error handling middleware
+ * Turn any thrown value into { statusCode, code, message, errors? }.
  *
- * Catches all errors thrown in the request pipeline and formats them
- * into consistent HTTP responses. Registered last, after all routes.
+ * Database constraint violations that reach this point were not anticipated
+ * by a service (services translate the expected ones into domain errors), so
+ * the messages stay generic and never echo database internals.
+ */
+const normalize = (err) => {
+  if (err instanceof AppError) {
+    return { statusCode: err.statusCode, code: err.code, message: err.message, errors: err.errors };
+  }
+  if (err instanceof ZodError) {
+    const validation = ValidationError.fromZodError(err);
+    return {
+      statusCode: 400,
+      code: validation.code,
+      message: validation.message,
+      errors: validation.errors,
+    };
+  }
+  if (isUniqueViolation(err)) {
+    return {
+      statusCode: 409,
+      code: 'conflict',
+      message: 'A resource with the provided value already exists',
+    };
+  }
+  if (isForeignKeyViolation(err)) {
+    return {
+      statusCode: 409,
+      code: 'conflict',
+      message: 'The operation conflicts with related records',
+    };
+  }
+  if (isExclusionViolation(err) || isCheckViolation(err)) {
+    return {
+      statusCode: 409,
+      code: 'conflict',
+      message: 'The operation violates a data integrity rule',
+    };
+  }
+  if (isRecordNotFound(err)) {
+    return { statusCode: 404, code: 'not_found', message: 'The requested resource was not found' };
+  }
+  if (err && HTTP_PARSER_ERRORS[err.type]) {
+    return HTTP_PARSER_ERRORS[err.type];
+  }
+  return INTERNAL_ERROR;
+};
+
+/**
+ * Centralized error handler, registered after all routes.
  *
- * Error handling priority (see docs/ARCHITECTURE.md):
- * 1. AppError instances — use their statusCode and status
- * 2. ZodError — converted to a ValidationError (400)
- * 3. Generic Error objects — honor err.statusCode if set, else 500;
- *    the real message is only exposed in development
- *
- * Response format:
- * {
- *   status: string,   // 'error', 'validation_error', 'not_found', etc.
- *   message: string,  // User-facing error message
- *   errors: [...]     // Only for validation errors
- * }
+ * Response contract (docs/API.md → "Error response"):
+ *   { status: <error code>, message, errors?, requestId, stack? }
+ * `stack` is only included in development. 5xx errors are logged with the
+ * full error; their message is always replaced by a generic one.
  */
 const errorHandler = (err, req, res, next) => {
-  let statusCode = 500;
-  let status = 'error';
-  let message = INTERNAL_SERVER_ERROR_MESSAGE;
-  let extraFields = {};
-
-  if (err instanceof AppError) {
-    statusCode = err.statusCode;
-    status = err.status;
-    message = err.message;
-
-    if (err.errors) {
-      extraFields.errors = err.errors;
-    }
-  } else if (err instanceof ZodError) {
-    const validationError = ValidationError.fromZodError(err);
-    statusCode = validationError.statusCode;
-    status = validationError.status;
-    message = validationError.message;
-    extraFields.errors = validationError.errors;
-  }
-  else if(err instanceof Prisma.PrismaClientKnownRequestError){
-    switch(err.code){
-      case 'P2002':
-      statusCode =409;
-      status='error';
-      message='a resource with provided value already exists';
-      break;
-
-      case 'P2003':
-        statusCode = 409;
-        status= 'error';
-        message = 'The resource cannot be deleted because it is still referenced';
-        break;
-
-      case 'P2025':
-        statusCode = 404;
-        status = 'error';
-        message = 'The requested resource was not found';
-        break;
-
-      default:
-        statusCode = 500;
-        status = 'error';
-        message = INTERNAL_SERVER_ERROR_MESSAGE;
-        break;
-    }
-  }
-  else {
-    statusCode = err.statusCode ?? 500;
-
-    if (config.env.isDev || statusCode < 500) {
-      message = err.message;
-    }
+  if (res.headersSent) {
+    // Too late to send a JSON error; let Express close the connection.
+    return next(err);
   }
 
-  if (config.env.isDev && err.stack) {
-    extraFields.stack = err.stack;
-  }
+  const { statusCode, code, message, errors } = normalize(err);
+  const log = req.log;
 
   if (statusCode >= 500) {
-    console.error(`[${new Date().toISOString()}] ${statusCode} Error:`, err);
+    log?.error({ err }, 'Unhandled error');
+  } else {
+    log?.debug({ err: { name: err?.name, message: err?.message } }, 'Request rejected');
+  }
+
+  if (err instanceof AppError && err.retryAfterSeconds !== undefined) {
+    res.setHeader('Retry-After', String(err.retryAfterSeconds));
   }
 
   res.status(statusCode).json({
-    status,
+    status: code,
     message,
-    ...extraFields,
+    ...(errors && { errors }),
+    ...(req.id && { requestId: req.id }),
+    ...(config.env.isDev && err?.stack && { stack: err.stack }),
   });
 };
 

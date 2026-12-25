@@ -1,7 +1,11 @@
-// This is your Prisma schema file,
-// learn more about it in the docs: https://pris.ly/d/prisma-schema
-
-// Get a free hosted Postgres database in seconds: `npx create-db`
+// Prisma schema for the Clinic Booking API.
+//
+// Some invariants cannot be expressed in Prisma's schema language and live as
+// raw SQL in their migrations (see docs/DATABASE.md → "Constraints"):
+//   - Availability CHECK (end_time > start_time)
+//   - Availability EXCLUDE constraint against overlapping live slots
+//   - Appointment partial unique index (one non-cancelled appointment per slot)
+//   - Specialty unique index on lower(name)
 
 generator client {
   provider     = "prisma-client"
@@ -24,7 +28,7 @@ model User {
   failed_login_count Int            @default(0)
   locked_until       DateTime?      @db.Timestamptz(6)
   created_at         DateTime       @default(now()) @db.Timestamptz(6)
-  updated_at         DateTime       @default(now()) @db.Timestamptz(6)
+  updated_at         DateTime       @default(now()) @updatedAt @db.Timestamptz(6)
 
   doctor        Doctor?
   patient       Patient?
@@ -44,11 +48,14 @@ model RefreshToken {
 
   @@index([user_id])
   @@index([family_id])
+  @@index([expires_at])
 }
 
 model Specialty {
   id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  name       String   @unique @db.VarChar(100)
+  // Case-insensitive uniqueness is enforced by the raw-SQL unique index
+  // "Specialty_name_lower_key" on lower(name).
+  name       String   @db.VarChar(100)
   created_at DateTime @default(now()) @db.Timestamptz(6)
   doctors    Doctor[]
 }
@@ -60,8 +67,11 @@ model Doctor {
   specialty_id   String         @db.Uuid
   specialty      Specialty      @relation(fields: [specialty_id], references: [id])
   bio            String?        @db.Text
+  // NULL until an admin verifies the doctor. Unverified doctors are hidden
+  // from the public directory and cannot publish availability.
+  verified_at    DateTime?      @db.Timestamptz(6)
   created_at     DateTime       @default(now()) @db.Timestamptz(6)
-  updated_at     DateTime       @default(now()) @db.Timestamptz(6)
+  updated_at     DateTime       @default(now()) @updatedAt @db.Timestamptz(6)
   appointments   Appointment[]
   availabilities Availability[]
 }
@@ -71,7 +81,7 @@ model Patient {
   user_id       String    @unique @db.Uuid
   date_of_birth DateTime? @db.Date
   created_at    DateTime  @default(now()) @db.Timestamptz(6)
-  updated_at    DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at    DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
 
   user User @relation(fields: [user_id], references: [id])
 
@@ -86,17 +96,24 @@ model Availability {
   start_time   DateTime           @db.Time()
   end_time     DateTime           @db.Time()
   status       AvailabilityStatus @default(AVAILABLE)
+  // Soft delete: slots referenced by appointment history are never removed.
+  deleted_at   DateTime?          @db.Timestamptz(6)
   created_at   DateTime           @default(now()) @db.Timestamptz(6)
-  updated_at   DateTime           @default(now()) @db.Timestamptz(6)
+  updated_at   DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
   appointments Appointment[]
 
+  // Target of the composite foreign key from Appointment, which guarantees an
+  // appointment's doctor_id always equals its slot's doctor_id.
+  @@unique([id, doctor_id])
   @@index([doctor_id, date])
 }
 
 model Appointment {
   id              String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   availability_id String            @db.Uuid
-  availability    Availability      @relation(fields: [availability_id], references: [id])
+  // Composite FK: (availability_id, doctor_id) must match a real slot of
+  // that same doctor, so the denormalized doctor_id can never disagree.
+  availability    Availability      @relation(fields: [availability_id, doctor_id], references: [id, doctor_id])
   doctor_id       String            @db.Uuid
   doctor          Doctor            @relation(fields: [doctor_id], references: [id])
   patient_id      String            @db.Uuid
@@ -104,7 +121,7 @@ model Appointment {
   status          AppointmentStatus @default(PENDING)
   notes           String?           @db.Text
   created_at      DateTime          @default(now()) @db.Timestamptz(6)
-  updated_at      DateTime          @default(now()) @db.Timestamptz(6)
+  updated_at      DateTime          @default(now()) @updatedAt @db.Timestamptz(6)
 
   @@index([patient_id])
   @@index([doctor_id])
@@ -126,4 +143,9 @@ enum AppointmentStatus {
   CONFIRMED
   CANCELLED
   COMPLETED
+  // Set by the maintenance job when a PENDING appointment's slot starts
+  // without the doctor having confirmed it.
+  EXPIRED
+  // Set by the doctor when the patient did not attend a CONFIRMED appointment.
+  NO_SHOW
 }

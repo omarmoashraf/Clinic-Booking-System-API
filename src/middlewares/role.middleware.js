@@ -1,10 +1,15 @@
-import { ForbiddenError } from "../errors/AppError.js";
+import { ForbiddenError } from '../errors/AppError.js';
 
-// use after auth.middleware
-
-export const requireRole = (...roles) =>(req,res,next)=>{
-  if(!req.user || !roles.includes(req.user.role)){
-    return next(new ForbiddenError('Insufficient Permissions'))
-  }
-  next();
-}
+/**
+ * Role gate; must run after `authenticate`. Answers only "may this role call
+ * this endpoint at all" — ownership checks belong to the services.
+ */
+export const requireRole =
+  (...roles) =>
+  (req, res, next) => {
+    if (!req.user || !roles.includes(req.user.role)) {
+      next(new ForbiddenError('Insufficient permissions'));
+      return;
+    }
+    next();
+  };

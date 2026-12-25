@@ -88,7 +88,7 @@ describe('POST /api/v1/auth/register', () => {
 
     assert.equal(second.status, 409);
     assert.equal(second.body.status, 'conflict');
-    assert.equal(second.body.message, 'Email already exist');
+    assert.equal(second.body.message, 'An account with this email already exists');
 
     const usersWithEmail = await prisma.user.count({ where: { email } });
     assert.equal(usersWithEmail, 1);

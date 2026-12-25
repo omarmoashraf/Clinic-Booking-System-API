@@ -1,12 +1,20 @@
 import jwt from 'jsonwebtoken';
 import config from '../config/index.js';
 
-export const generateAccessToken = (user) => {
-  return jwt.sign({ sub: user.id, role: user.role }, config.jwt.secret, {
-    expiresIn: config.jwt.accessExpiresIn,
-  });
-};
+const { secret, issuer, audience, algorithm, accessExpiresIn } = config.jwt;
 
-export const verifyAccessToken = (token) => {
-  return jwt.verify(token, config.jwt.secret);
-};
+export const generateAccessToken = (user) =>
+  jwt.sign({ role: user.role }, secret, {
+    algorithm,
+    expiresIn: accessExpiresIn,
+    issuer,
+    audience,
+    subject: user.id,
+  });
+
+/**
+ * Verify signature, expiry, issuer and audience. The algorithm is pinned so a
+ * token signed with any other algorithm is rejected outright.
+ */
+export const verifyAccessToken = (token) =>
+  jwt.verify(token, secret, { algorithms: [algorithm], issuer, audience });

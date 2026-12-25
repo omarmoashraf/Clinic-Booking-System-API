@@ -15,12 +15,22 @@ process.env.RATE_LIMIT_REFRESH_MAX = '2';
 const { default: request } = await import('supertest');
 const { default: app } = await import('../../src/app.js');
 const { setupTestDatabase, teardownTestDatabase } = await import('../helpers/db.js');
-const { uniqueEmail, TEST_PASSWORD, generateRefreshTokenValue } = await import('../helpers/auth.js');
+const { uniqueEmail, TEST_PASSWORD, generateRefreshTokenValue } =
+  await import('../helpers/auth.js');
 
 before(setupTestDatabase);
 after(teardownTestDatabase);
 
-const TOO_MANY = { message: 'Too many requests. Please try again later.' };
+const assertTooMany = (res) => {
+  assert.equal(res.body.status, 'rate_limited');
+  assert.equal(res.body.message, 'Too many requests. Please try again later.');
+  assert.equal(typeof res.body.requestId, 'string');
+  const retryAfter = Number(res.headers['retry-after']);
+  assert.ok(
+    Number.isInteger(retryAfter) && retryAfter >= 1 && retryAfter <= 15 * 60,
+    'Retry-After in seconds'
+  );
+};
 
 describe('auth rate limiting (per IP)', () => {
   it('returns 429 on POST /auth/login once the limit is used up', async () => {
@@ -30,7 +40,7 @@ describe('auth rate limiting (per IP)', () => {
         .post('/api/v1/auth/login')
         .send({ email: 'nobody@example.com', password: 'wrong-password' });
       statuses.push(res.status);
-      if (res.status === 429) assert.deepEqual(res.body, TOO_MANY);
+      if (res.status === 429) assertTooMany(res);
     }
     assert.deepEqual(statuses, [401, 401, 401, 429]);
   });
@@ -38,12 +48,14 @@ describe('auth rate limiting (per IP)', () => {
   it('returns 429 on POST /auth/register once the limit is used up', async () => {
     const statuses = [];
     for (let i = 0; i < 3; i++) {
-      const res = await request(app).post('/api/v1/auth/register').send({
-        email: uniqueEmail('ratelimit'),
-        password: TEST_PASSWORD,
-        fullName: 'Rate Limited',
-        role: 'PATIENT',
-      });
+      const res = await request(app)
+        .post('/api/v1/auth/register')
+        .send({
+          email: uniqueEmail('ratelimit'),
+          password: TEST_PASSWORD,
+          fullName: 'Rate Limited',
+          role: 'PATIENT',
+        });
       statuses.push(res.status);
     }
     assert.deepEqual(statuses, [201, 201, 429]);
@@ -54,9 +66,19 @@ describe('auth rate limiting (per IP)', () => {
     for (let i = 0; i < 3; i++) {
       const res = await request(app)
         .post('/api/v1/auth/refresh')
-        .send({ refreshToken: generateRefreshTokenValue() });
+        .set('Cookie', `refresh_token=${generateRefreshTokenValue()}`);
       statuses.push(res.status);
     }
     assert.deepEqual(statuses, [401, 401, 429]);
+  });
+
+  it('ignores X-Forwarded-For when no proxy is trusted (cannot dodge the limit)', async () => {
+    // The login bucket for this IP is already exhausted by the first test.
+    const res = await request(app)
+      .post('/api/v1/auth/login')
+      .set('X-Forwarded-For', '198.51.100.77')
+      .send({ email: 'nobody@example.com', password: 'wrong-password' });
+    assert.equal(res.status, 429);
+    assertTooMany(res);
   });
 });

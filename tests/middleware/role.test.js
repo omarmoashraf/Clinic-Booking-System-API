@@ -46,8 +46,8 @@ describe('requireRole middleware', () => {
       (error) => {
         assert.ok(error instanceof ForbiddenError);
         assert.equal(error.statusCode, 403);
-        assert.equal(error.status, 'forbidden');
-        assert.equal(error.message, 'Insufficient Permissions');
+        assert.equal(error.code, 'forbidden');
+        assert.equal(error.message, 'Insufficient permissions');
         return true;
       }
     );

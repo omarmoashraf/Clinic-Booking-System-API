@@ -1,0 +1,18 @@
+# Development override: source hot reload and a published database port.
+#
+#   docker compose -f compose.yaml -f compose.dev.yaml up --build
+services:
+  db:
+    ports:
+      - '127.0.0.1:${DB_PORT:-5434}:5432'
+
+  api:
+    build:
+      target: dev
+    environment:
+      NODE_ENV: development
+    volumes:
+      - ./src:/app/src
+      # Keep the Prisma client generated inside the image, not the host's copy.
+      # (Docker creates an empty, git-ignored src/generated mount point.)
+      - /app/src/generated

@@ -1,57 +1,33 @@
 import prisma from '../lib/prisma.js';
+import { toSkipTake } from '../utils/pagination.js';
 
-export const findById = (id, client = prisma) => {
-  return client.specialty.findUnique({ where: { id } });
-};
+export const findById = (id, client = prisma) => client.specialty.findUnique({ where: { id } });
 
-export const findByName = (name , client = prisma) =>{
-  return client.specialty.findUnique({where: {name}});
-}
+/**
+ * Case-insensitive name lookup, matching the database's unique index on
+ * lower(name).
+ */
+export const findByName = (name, client = prisma) =>
+  client.specialty.findFirst({ where: { name: { equals: name, mode: 'insensitive' } } });
 
-export const findAll = async (
-  { page = 1, limit = 10, search },
-  client = prisma
-) => {
-  const skip = (page - 1) * limit;
-
-  const where = search
-    ? {
-        name: {
-          contains: search,
-          mode: 'insensitive',
-        },
-      }
-    : {};
+export const findAll = async ({ page, limit, search }, client = prisma) => {
+  const where = search ? { name: { contains: search, mode: 'insensitive' } } : {};
 
   const [specialties, total] = await Promise.all([
     client.specialty.findMany({
       where,
-      skip,
-      take: limit,
-      orderBy: { name: 'asc' },
+      ...toSkipTake({ page, limit }),
+      orderBy: [{ name: 'asc' }, { id: 'asc' }],
     }),
-    client.specialty.count({
-      where,
-    }),
+    client.specialty.count({ where }),
   ]);
 
-  return {
-    specialties,
-    total,
-  };
+  return { specialties, total };
 };
 
+export const createSpecialty = (data, client = prisma) => client.specialty.create({ data });
 
-export const createSpecialty = (data , client = prisma) =>{
-  return client.specialty.create({data});
-};
+export const updateSpecialty = (id, data, client = prisma) =>
+  client.specialty.update({ where: { id }, data });
 
-export const updateSpecialty = (id , data , client = prisma)=>{
-
-  return client.specialty.update({where: {id}, data});
-}
-
-
-export const deleteSpecialty = (id , client = prisma) =>{
-  return client.specialty.delete({where: {id}});
-}
+export const deleteSpecialty = (id, client = prisma) => client.specialty.delete({ where: { id } });

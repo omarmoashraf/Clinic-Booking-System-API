@@ -3,7 +3,7 @@
   "info": {
     "title": "Clinic Booking API",
     "version": "1.0.0",
-    "description": "Backend REST API for managing clinic appointment scheduling. Patients browse doctors, check availability, and book/cancel appointments. Doctors manage availability and appointment status. Admins manage users, doctors, and specialties."
+    "description": "Backend REST API for managing clinic appointment scheduling. Patients browse verified doctors, check availability, and book/cancel appointments. Doctors manage availability and appointment status. Admins manage users, verify doctors, and manage specialties. Every response carries an `X-Request-Id` header; cross-origin browser clients must send requests with credentials for the refresh cookie."
   },
   "servers": [
     {
@@ -15,34 +15,110 @@
       "description": "Local Development Server"
     }
   ],
+  "tags": [
+    {
+      "name": "System"
+    },
+    {
+      "name": "Auth"
+    },
+    {
+      "name": "Users"
+    },
+    {
+      "name": "Doctors"
+    },
+    {
+      "name": "Patients"
+    },
+    {
+      "name": "Specialties"
+    },
+    {
+      "name": "Availability"
+    },
+    {
+      "name": "Appointments"
+    },
+    {
+      "name": "Admin"
+    }
+  ],
   "components": {
     "securitySchemes": {
       "BearerAuth": {
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "Enter your short-lived access token (JWT)"
+        "description": "Short-lived access token (HS256 JWT with iss, aud, sub and role claims), returned by login and refresh."
+      },
+      "cookieAuth": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "refresh_token",
+        "description": "HttpOnly refresh-token cookie set by login/refresh and scoped to Path=/api/v1/auth. Used by POST /auth/refresh and POST /auth/logout; browsers send it automatically when the request is made with credentials."
       }
     },
     "schemas": {
       "ErrorResponse": {
         "type": "object",
+        "required": [
+          "status",
+          "message"
+        ],
         "properties": {
           "status": {
             "type": "string",
-            "example": "error"
+            "description": "Machine-readable error code",
+            "enum": [
+              "validation_error",
+              "bad_request",
+              "unauthorized",
+              "forbidden",
+              "not_found",
+              "conflict",
+              "payload_too_large",
+              "unsupported_media_type",
+              "rate_limited",
+              "internal_error",
+              "service_unavailable"
+            ],
+            "example": "conflict"
           },
           "message": {
             "type": "string",
-            "example": "Invalid credentials or resource not found"
+            "example": "Appointment slot is already booked"
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Same value as the X-Request-Id response header",
+            "example": "a3f1c2d4-5b6e-4f70-8a91-b2c3d4e5f607"
+          },
+          "stack": {
+            "type": "string",
+            "description": "Only present when the server runs in development mode"
           }
+        },
+        "example": {
+          "status": "conflict",
+          "message": "Appointment slot is already booked",
+          "requestId": "req-123"
         }
       },
       "ValidationErrorResponse": {
         "type": "object",
+        "required": [
+          "status",
+          "message"
+        ],
         "properties": {
           "status": {
             "type": "string",
+            "description": "`validation_error`, or `bad_request` for a malformed JSON body",
+            "enum": [
+              "validation_error",
+              "bad_request"
+            ],
             "example": "validation_error"
           },
           "message": {
@@ -60,28 +136,27 @@
                 },
                 "message": {
                   "type": "string",
-                  "example": "must be a valid email"
+                  "example": "Must be a valid email"
                 },
                 "code": {
                   "type": "string",
-                  "example": "invalid_string"
+                  "example": "invalid_format"
                 }
               }
             }
-          }
-        }
-      },
-      "RateLimitErrorResponse": {
-        "type": "object",
-        "properties": {
-          "message": {
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "stack": {
             "type": "string",
-            "example": "Too many requests. Please try again later."
+            "description": "Only present in development mode"
           }
         }
       },
       "User": {
         "type": "object",
+        "description": "Admin view of an account. Doctors also carry `doctor`.",
         "properties": {
           "id": {
             "type": "string",
@@ -116,11 +191,26 @@
           "updatedAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "doctor": {
+            "type": "object",
+            "description": "Present only for DOCTOR accounts",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "Doctor profile id (use with /admin/doctors/{id}/verify)"
+              },
+              "isVerified": {
+                "type": "boolean"
+              }
+            }
           }
         }
       },
       "UserProfile": {
         "type": "object",
+        "description": "The account merged with its role profile (`patient` or `doctor`; neither for ADMIN).",
         "properties": {
           "id": {
             "type": "string",
@@ -158,7 +248,6 @@
           },
           "patient": {
             "type": "object",
-            "nullable": true,
             "properties": {
               "id": {
                 "type": "string",
@@ -173,7 +262,6 @@
           },
           "doctor": {
             "type": "object",
-            "nullable": true,
             "properties": {
               "id": {
                 "type": "string",
@@ -194,6 +282,9 @@
                     "type": "string"
                   }
                 }
+              },
+              "isVerified": {
+                "type": "boolean"
               }
             }
           }
@@ -227,6 +318,27 @@
           }
         }
       },
+      "VerifiedDoctor": {
+        "type": "object",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DoctorProfile"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "isVerified": {
+                "type": "boolean",
+                "example": true
+              },
+              "verifiedAt": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          }
+        ]
+      },
       "Specialty": {
         "type": "object",
         "properties": {
@@ -237,7 +349,7 @@
           "name": {
             "type": "string"
           },
-          "created_at": {
+          "createdAt": {
             "type": "string",
             "format": "date-time"
           }
@@ -245,6 +357,7 @@
       },
       "AvailabilitySlot": {
         "type": "object",
+        "description": "Clinic wall-clock values in Africa/Cairo.",
         "properties": {
           "id": {
             "type": "string",
@@ -276,8 +389,10 @@
             "enum": [
               "PENDING",
               "CONFIRMED",
+              "CANCELLED",
               "COMPLETED",
-              "CANCELLED"
+              "EXPIRED",
+              "NO_SHOW"
             ]
           },
           "notes": {
@@ -363,14 +478,11 @@
           },
           "data": {
             "type": "object",
+            "description": "The refresh token is never in the body; it is set as an HttpOnly cookie.",
             "properties": {
               "accessToken": {
                 "type": "string",
                 "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-              },
-              "refreshToken": {
-                "type": "string",
-                "example": "7d5e4b2a1c0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f"
               },
               "user": {
                 "type": "object",
@@ -457,6 +569,18 @@
           },
           "data": {
             "$ref": "#/components/schemas/DoctorProfile"
+          }
+        }
+      },
+      "VerifiedDoctorResponse": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "example": "success"
+          },
+          "data": {
+            "$ref": "#/components/schemas/VerifiedDoctor"
           }
         }
       },
@@ -582,13 +706,14 @@
   "paths": {
     "/health": {
       "get": {
-        "summary": "Health Check",
+        "summary": "Liveness check",
+        "description": "The process is up. Never touches the database.",
         "tags": [
           "System"
         ],
         "responses": {
           "200": {
-            "description": "Server is healthy",
+            "description": "Server is alive",
             "content": {
               "application/json": {
                 "schema": {
@@ -601,7 +726,7 @@
                     "data": {
                       "type": "object",
                       "properties": {
-                        "message": {
+                        "status": {
                           "type": "string",
                           "example": "ok"
                         }
@@ -615,9 +740,60 @@
         }
       }
     },
+    "/health/ready": {
+      "get": {
+        "summary": "Readiness check",
+        "description": "Verifies the database answers a trivial query.",
+        "tags": [
+          "System"
+        ],
+        "responses": {
+          "200": {
+            "description": "Database reachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "example": "success"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "example": "ok"
+                        },
+                        "database": {
+                          "type": "string",
+                          "example": "up"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Database unavailable (`service_unavailable`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/auth/register": {
       "post": {
         "summary": "Register a new patient or doctor",
+        "description": "Never auto-authenticates; call /auth/login afterwards. Doctors start unverified and are hidden from the public directory until an admin verifies them. ADMIN is not a registrable role.",
         "tags": [
           "Auth"
         ],
@@ -636,18 +812,24 @@
                 "properties": {
                   "email": {
                     "type": "string",
-                    "format": "email"
+                    "format": "email",
+                    "maxLength": 255
                   },
                   "password": {
                     "type": "string",
                     "minLength": 8,
-                    "maxLength": 72
+                    "description": "At least 8 characters and at most 72 UTF-8 bytes (bcrypt limit)"
                   },
                   "fullName": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 150
                   },
                   "phone": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 30,
+                    "pattern": "^\\+?[0-9 ().-]{6,30}$",
+                    "example": "+201000000000"
                   },
                   "role": {
                     "type": "string",
@@ -659,7 +841,7 @@
                   "specialtyId": {
                     "type": "string",
                     "format": "uuid",
-                    "description": "Required for DOCTOR"
+                    "description": "Required when role is DOCTOR"
                   }
                 }
               }
@@ -678,7 +860,7 @@
             }
           },
           "400": {
-            "description": "Validation failed",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -687,8 +869,18 @@
               }
             }
           },
+          "404": {
+            "description": "The specialtyId does not exist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "409": {
-            "description": "Email already registered",
+            "description": "An account with this email already exists",
             "content": {
               "application/json": {
                 "schema": {
@@ -698,11 +890,19 @@
             }
           },
           "429": {
-            "description": "Rate limit exceeded (5 requests per hour)",
+            "description": "Rate limit exceeded (5 requests per hour per IP by default)",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the client may retry",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RateLimitErrorResponse"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -712,7 +912,8 @@
     },
     "/auth/login": {
       "post": {
-        "summary": "Authenticate and receive access + refresh tokens",
+        "summary": "Authenticate and receive an access token plus the refresh cookie",
+        "description": "Returns the access token in the body and sets the HttpOnly `refresh_token` cookie. Every failure (unknown email, wrong password, deactivated or locked account) returns the same 401. After 5 consecutive failed attempts the account is locked for 15 minutes.",
         "tags": [
           "Auth"
         ],
@@ -732,7 +933,9 @@
                     "format": "email"
                   },
                   "password": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
                   }
                 }
               }
@@ -748,10 +951,18 @@
                   "$ref": "#/components/schemas/AuthResponse"
                 }
               }
+            },
+            "headers": {
+              "Set-Cookie": {
+                "description": "Sets the HttpOnly `refresh_token` cookie (Path=/api/v1/auth, SameSite=Strict by default, Secure in production, Max-Age = session lifetime).",
+                "schema": {
+                  "type": "string"
+                }
+              }
             }
           },
           "400": {
-            "description": "Validation failed",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -761,7 +972,7 @@
             }
           },
           "401": {
-            "description": "Invalid email or password (or locked/inactive)",
+            "description": "Invalid email or password (also for locked or deactivated accounts)",
             "content": {
               "application/json": {
                 "schema": {
@@ -771,11 +982,19 @@
             }
           },
           "429": {
-            "description": "Rate limit exceeded (10 requests per 15 minutes)",
+            "description": "Rate limit exceeded (10 requests per 15 minutes per IP by default)",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the client may retry",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RateLimitErrorResponse"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -785,51 +1004,37 @@
     },
     "/auth/refresh": {
       "post": {
-        "summary": "Rotate refresh token for new access + refresh tokens",
+        "summary": "Rotate the refresh cookie and receive a new access token",
+        "description": "Takes no body: the refresh token is read from the `refresh_token` cookie (send the request with credentials). The token is single-use; presenting an already-rotated token revokes the whole session family. The session lifetime is absolute (JWT_REFRESH_EXPIRES_IN from login) and rotation never extends it. On any failure the cookie is cleared.",
         "tags": [
           "Auth"
         ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "required": [
-                  "refreshToken"
-                ],
-                "properties": {
-                  "refreshToken": {
-                    "type": "string"
-                  }
-                }
-              }
-            }
+        "security": [
+          {
+            "cookieAuth": []
           }
-        },
+        ],
         "responses": {
           "200": {
-            "description": "Tokens rotated successfully",
+            "description": "Session refreshed",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AuthResponse"
                 }
               }
-            }
-          },
-          "400": {
-            "description": "Validation failed",
-            "content": {
-              "application/json": {
+            },
+            "headers": {
+              "Set-Cookie": {
+                "description": "Sets the HttpOnly `refresh_token` cookie (Path=/api/v1/auth, SameSite=Strict by default, Secure in production, Max-Age = session lifetime).",
                 "schema": {
-                  "$ref": "#/components/schemas/ValidationErrorResponse"
+                  "type": "string"
                 }
               }
             }
           },
           "401": {
-            "description": "Invalid or revoked token (family revoked if reused)",
+            "description": "Cookie missing, unknown, expired or revoked, or the account is deactivated. The cookie is cleared.",
             "content": {
               "application/json": {
                 "schema": {
@@ -839,63 +1044,15 @@
             }
           },
           "429": {
-            "description": "Rate limit exceeded (20 requests per 15 minutes)",
-            "content": {
-              "application/json": {
+            "description": "Rate limit exceeded (20 requests per 15 minutes per IP by default)",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the client may retry",
                 "schema": {
-                  "$ref": "#/components/schemas/RateLimitErrorResponse"
+                  "type": "integer"
                 }
               }
-            }
-          }
-        }
-      }
-    },
-    "/auth/logout": {
-      "post": {
-        "summary": "Revoke session refresh token family",
-        "tags": [
-          "Auth"
-        ],
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "required": [
-                  "refreshToken"
-                ],
-                "properties": {
-                  "refreshToken": {
-                    "type": "string"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "responses": {
-          "204": {
-            "description": "Logged out successfully"
-          },
-          "400": {
-            "description": "Validation failed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ValidationErrorResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Unauthorized",
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -907,9 +1064,37 @@
         }
       }
     },
+    "/auth/logout": {
+      "post": {
+        "summary": "End the session",
+        "description": "Public: no access token is required. Reads the `refresh_token` cookie, revokes that session family and clears the cookie. Always 204, even with a missing, unknown or expired cookie (idempotent).",
+        "tags": [
+          "Auth"
+        ],
+        "security": [
+          {
+            "cookieAuth": []
+          },
+          {}
+        ],
+        "responses": {
+          "204": {
+            "description": "Logged out; the refresh cookie is cleared",
+            "headers": {
+              "Set-Cookie": {
+                "description": "Clears the `refresh_token` cookie.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/users/me": {
       "get": {
-        "summary": "Get current authenticated user profile",
+        "summary": "Get the authenticated user with their role profile",
         "tags": [
           "Users"
         ],
@@ -920,7 +1105,7 @@
         ],
         "responses": {
           "200": {
-            "description": "User profile retrieved",
+            "description": "Current user",
             "content": {
               "application/json": {
                 "schema": {
@@ -930,7 +1115,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized or deactivated account",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -940,7 +1125,7 @@
             }
           },
           "404": {
-            "description": "User profile not found",
+            "description": "The role profile row is missing (integrity error)",
             "content": {
               "application/json": {
                 "schema": {
@@ -954,7 +1139,8 @@
     },
     "/doctors": {
       "get": {
-        "summary": "Browse doctor directory",
+        "summary": "List doctors",
+        "description": "Public directory: only doctors that are active AND verified.",
         "tags": [
           "Doctors"
         ],
@@ -964,6 +1150,7 @@
             "in": "query",
             "schema": {
               "type": "integer",
+              "minimum": 1,
               "default": 1
             }
           },
@@ -972,14 +1159,19 @@
             "in": "query",
             "schema": {
               "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
               "default": 10
             }
           },
           {
             "name": "specialty",
             "in": "query",
+            "description": "Specialty id or case-insensitive name; an unknown value yields an empty page",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
             }
           }
         ],
@@ -995,7 +1187,7 @@
             }
           },
           "400": {
-            "description": "Invalid pagination query parameters",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1036,7 +1228,7 @@
             }
           },
           "400": {
-            "description": "Invalid doctor ID UUID",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1046,7 +1238,7 @@
             }
           },
           "404": {
-            "description": "Doctor not found",
+            "description": "Doctor not found, deactivated or not yet verified",
             "content": {
               "application/json": {
                 "schema": {
@@ -1070,13 +1262,16 @@
           }
         ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
                 "properties": {
                   "bio": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1000
                   },
                   "specialtyId": {
                     "type": "string",
@@ -1099,7 +1294,7 @@
             }
           },
           "400": {
-            "description": "Validation failed",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1109,7 +1304,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1119,7 +1314,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (DOCTOR role required)",
+            "description": "DOCTOR role required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1153,20 +1348,26 @@
           }
         ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
                 "properties": {
                   "fullName": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 150
                   },
                   "phone": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 30,
+                    "pattern": "^\\+?[0-9 ().-]{6,30}$"
                   },
                   "dateOfBirth": {
                     "type": "string",
-                    "example": "1995-06-15"
+                    "example": "1995-06-15",
+                    "description": "YYYY-MM-DD, between 1900-01-01 and today"
                   }
                 }
               }
@@ -1185,7 +1386,7 @@
             }
           },
           "400": {
-            "description": "Validation failed",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1195,7 +1396,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1205,7 +1406,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (PATIENT role required)",
+            "description": "PATIENT role required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1239,6 +1440,7 @@
             "in": "query",
             "schema": {
               "type": "integer",
+              "minimum": 1,
               "default": 1
             }
           },
@@ -1247,14 +1449,18 @@
             "in": "query",
             "schema": {
               "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
               "default": 10
             }
           },
           {
             "name": "search",
             "in": "query",
+            "description": "Case-insensitive contains filter on the name",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 100
             }
           }
         ],
@@ -1270,7 +1476,7 @@
             }
           },
           "400": {
-            "description": "Invalid query parameters",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1302,7 +1508,10 @@
                 ],
                 "properties": {
                   "name": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 100,
+                    "description": "Letters, spaces, hyphens and ampersands only; unique case-insensitively"
                   }
                 }
               }
@@ -1321,7 +1530,7 @@
             }
           },
           "400": {
-            "description": "Validation failed",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1331,7 +1540,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1341,7 +1550,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (ADMIN role required)",
+            "description": "ADMIN role required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1351,7 +1560,7 @@
             }
           },
           "409": {
-            "description": "Specialty name already exists",
+            "description": "A specialty with this name already exists (case-insensitive)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1392,7 +1601,7 @@
             }
           },
           "400": {
-            "description": "Invalid UUID",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1402,7 +1611,7 @@
             }
           },
           "404": {
-            "description": "Specialty not found",
+            "description": "Resource not found (`not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1415,6 +1624,7 @@
       },
       "patch": {
         "summary": "Update specialty (ADMIN)",
+        "description": "Uses the same name rules as create. Renaming to its own current name succeeds.",
         "tags": [
           "Specialties"
         ],
@@ -1445,7 +1655,9 @@
                 ],
                 "properties": {
                   "name": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 100
                   }
                 }
               }
@@ -1464,7 +1676,7 @@
             }
           },
           "400": {
-            "description": "Validation failed",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1474,7 +1686,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1484,7 +1696,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (ADMIN role required)",
+            "description": "ADMIN role required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1494,7 +1706,7 @@
             }
           },
           "404": {
-            "description": "Specialty not found",
+            "description": "Resource not found (`not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1504,7 +1716,7 @@
             }
           },
           "409": {
-            "description": "Name conflict",
+            "description": "Another specialty already has this name (case-insensitive)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1541,7 +1753,7 @@
             "description": "Deleted"
           },
           "400": {
-            "description": "Invalid UUID",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1551,7 +1763,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1561,7 +1773,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (ADMIN role required)",
+            "description": "ADMIN role required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1571,7 +1783,7 @@
             }
           },
           "404": {
-            "description": "Specialty not found",
+            "description": "Resource not found (`not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1581,7 +1793,7 @@
             }
           },
           "409": {
-            "description": "Doctor still assigned to specialty",
+            "description": "A doctor is still assigned to this specialty",
             "content": {
               "application/json": {
                 "schema": {
@@ -1595,7 +1807,8 @@
     },
     "/doctors/{doctorId}/availability": {
       "get": {
-        "summary": "List available slots for a doctor",
+        "summary": "List bookable slots for a doctor",
+        "description": "Returns only AVAILABLE slots that have not started yet in clinic time (Africa/Cairo); `from` can narrow the window but never reveals past slots. Ordered by date then start time.",
         "tags": [
           "Availability"
         ],
@@ -1612,6 +1825,7 @@
           {
             "name": "from",
             "in": "query",
+            "description": "Inclusive lower date bound (YYYY-MM-DD)",
             "schema": {
               "type": "string",
               "example": "2026-09-01"
@@ -1620,6 +1834,7 @@
           {
             "name": "to",
             "in": "query",
+            "description": "Inclusive upper date bound (YYYY-MM-DD); must not be earlier than `from`",
             "schema": {
               "type": "string",
               "example": "2026-09-30"
@@ -1638,7 +1853,7 @@
             }
           },
           "400": {
-            "description": "Validation error in doctorId or dates",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1648,7 +1863,7 @@
             }
           },
           "404": {
-            "description": "Doctor not found",
+            "description": "Doctor not found, deactivated or not yet verified",
             "content": {
               "application/json": {
                 "schema": {
@@ -1663,6 +1878,7 @@
     "/doctors/me/availability": {
       "post": {
         "summary": "Create an availability slot (DOCTOR)",
+        "description": "Only verified doctors may publish availability. The slot must start in the future in clinic time. Overlapping slots are rejected (service check plus a database exclusion constraint).",
         "tags": [
           "Availability"
         ],
@@ -1685,15 +1901,18 @@
                 "properties": {
                   "date": {
                     "type": "string",
-                    "example": "2026-09-01"
+                    "example": "2026-09-01",
+                    "description": "YYYY-MM-DD"
                   },
                   "startTime": {
                     "type": "string",
-                    "example": "09:30"
+                    "example": "09:30",
+                    "description": "HH:mm, 24-hour"
                   },
                   "endTime": {
                     "type": "string",
-                    "example": "11:00"
+                    "example": "11:00",
+                    "description": "HH:mm, 24-hour; must be after startTime"
                   }
                 }
               }
@@ -1712,7 +1931,7 @@
             }
           },
           "400": {
-            "description": "Validation failed (e.g. endTime <= startTime)",
+            "description": "Validation failed (e.g. endTime not after startTime, or the slot has already started)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1722,7 +1941,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1732,7 +1951,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (DOCTOR role required)",
+            "description": "DOCTOR role required, or the doctor account is not verified yet",
             "content": {
               "application/json": {
                 "schema": {
@@ -1752,7 +1971,7 @@
             }
           },
           "409": {
-            "description": "Slot overlaps with an existing slot",
+            "description": "Slot overlaps an existing slot",
             "content": {
               "application/json": {
                 "schema": {
@@ -1767,6 +1986,7 @@
     "/doctors/me/availability/{id}": {
       "delete": {
         "summary": "Delete own availability slot (DOCTOR)",
+        "description": "Soft-deletes the slot so cancelled-appointment history survives. A slot with cancelled history can be deleted; a booked slot cannot.",
         "tags": [
           "Availability"
         ],
@@ -1791,7 +2011,7 @@
             "description": "Slot deleted"
           },
           "400": {
-            "description": "Invalid slot ID",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1801,7 +2021,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1811,7 +2031,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (DOCTOR role required or not owner)",
+            "description": "DOCTOR role required, or the slot belongs to another doctor",
             "content": {
               "application/json": {
                 "schema": {
@@ -1821,7 +2041,7 @@
             }
           },
           "404": {
-            "description": "Slot not found",
+            "description": "Resource not found (`not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1831,7 +2051,7 @@
             }
           },
           "409": {
-            "description": "Slot is already booked",
+            "description": "The slot is booked",
             "content": {
               "application/json": {
                 "schema": {
@@ -1846,6 +2066,7 @@
     "/appointments": {
       "post": {
         "summary": "Book an appointment against an available slot (PATIENT)",
+        "description": "The patient comes from the access token and the doctor from the slot. The slot is claimed atomically; concurrent bookings produce one 201 and one 409.",
         "tags": [
           "Appointments"
         ],
@@ -1869,7 +2090,8 @@
                     "format": "uuid"
                   },
                   "notes": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 1000
                   }
                 }
               }
@@ -1878,7 +2100,7 @@
         },
         "responses": {
           "201": {
-            "description": "Appointment booked",
+            "description": "Appointment booked (status PENDING)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1888,7 +2110,7 @@
             }
           },
           "400": {
-            "description": "Validation failed",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1898,7 +2120,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1908,7 +2130,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (PATIENT role required)",
+            "description": "PATIENT role required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1918,7 +2140,7 @@
             }
           },
           "404": {
-            "description": "Availability slot not found",
+            "description": "Slot not found, or its doctor is deactivated or unverified",
             "content": {
               "application/json": {
                 "schema": {
@@ -1928,7 +2150,7 @@
             }
           },
           "409": {
-            "description": "Slot already booked",
+            "description": "The slot is already booked or has already started",
             "content": {
               "application/json": {
                 "schema": {
@@ -1943,6 +2165,7 @@
     "/appointments/me": {
       "get": {
         "summary": "List own appointments (PATIENT or DOCTOR)",
+        "description": "Ordered by slot date then start time.",
         "tags": [
           "Appointments"
         ],
@@ -1957,6 +2180,7 @@
             "in": "query",
             "schema": {
               "type": "integer",
+              "minimum": 1,
               "default": 1
             }
           },
@@ -1965,6 +2189,8 @@
             "in": "query",
             "schema": {
               "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
               "default": 10
             }
           },
@@ -1976,8 +2202,10 @@
               "enum": [
                 "PENDING",
                 "CONFIRMED",
+                "CANCELLED",
                 "COMPLETED",
-                "CANCELLED"
+                "EXPIRED",
+                "NO_SHOW"
               ]
             }
           }
@@ -1994,7 +2222,7 @@
             }
           },
           "400": {
-            "description": "Invalid query parameters",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2004,7 +2232,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2014,7 +2242,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (PATIENT or DOCTOR role required)",
+            "description": "PATIENT or DOCTOR role required",
             "content": {
               "application/json": {
                 "schema": {
@@ -2060,7 +2288,7 @@
             }
           },
           "400": {
-            "description": "Invalid UUID",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2070,7 +2298,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2080,7 +2308,7 @@
             }
           },
           "403": {
-            "description": "Forbidden for non-owners (unless ADMIN)",
+            "description": "Not the owner (unless ADMIN)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2090,7 +2318,7 @@
             }
           },
           "404": {
-            "description": "Appointment not found",
+            "description": "Resource not found (`not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2104,7 +2332,8 @@
     },
     "/appointments/{id}/status": {
       "patch": {
-        "summary": "Update appointment status (DOCTOR confirm/complete/cancel, PATIENT cancel)",
+        "summary": "Update appointment status (DOCTOR confirm/complete/no-show/cancel, PATIENT cancel)",
+        "description": "Rules: confirm = doctor, before slot start; cancel = patient or doctor, before slot start, from PENDING or CONFIRMED (releases the slot); complete and no-show = doctor, from CONFIRMED, only after slot start. PENDING appointments whose slot started become EXPIRED via the maintenance job (not requestable). Errors are evaluated in this order: 404, 403 (patient requesting a non-cancel status), 403 (not the owner), 409 (invalid transition), 409 (timing).",
         "tags": [
           "Appointments"
         ],
@@ -2138,8 +2367,9 @@
                     "type": "string",
                     "enum": [
                       "CONFIRMED",
+                      "CANCELLED",
                       "COMPLETED",
-                      "CANCELLED"
+                      "NO_SHOW"
                     ]
                   }
                 }
@@ -2159,7 +2389,7 @@
             }
           },
           "400": {
-            "description": "Validation failed",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2169,7 +2399,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2179,7 +2409,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (role/ownership violation)",
+            "description": "A patient requested a status other than CANCELLED, or the caller does not own the appointment",
             "content": {
               "application/json": {
                 "schema": {
@@ -2189,7 +2419,7 @@
             }
           },
           "404": {
-            "description": "Appointment not found",
+            "description": "Resource not found (`not_found`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2199,7 +2429,7 @@
             }
           },
           "409": {
-            "description": "Invalid status transition or past appointment modification",
+            "description": "Invalid transition for the current status or actor, or wrong timing relative to the slot start",
             "content": {
               "application/json": {
                 "schema": {
@@ -2228,6 +2458,7 @@
             "in": "query",
             "schema": {
               "type": "integer",
+              "minimum": 1,
               "default": 1
             }
           },
@@ -2236,6 +2467,8 @@
             "in": "query",
             "schema": {
               "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
               "default": 10
             }
           },
@@ -2261,6 +2494,18 @@
                 "false"
               ]
             }
+          },
+          {
+            "name": "isVerified",
+            "in": "query",
+            "description": "Filter doctors by verification state",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            }
           }
         ],
         "responses": {
@@ -2275,7 +2520,7 @@
             }
           },
           "400": {
-            "description": "Validation failed",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2285,7 +2530,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2295,7 +2540,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (ADMIN role required)",
+            "description": "ADMIN role required",
             "content": {
               "application/json": {
                 "schema": {
@@ -2310,6 +2555,7 @@
     "/admin/users/{id}": {
       "patch": {
         "summary": "Update user account details / deactivate (ADMIN)",
+        "description": "Deactivating an account revokes all its refresh tokens and cancels its upcoming appointments. An admin cannot deactivate their own account.",
         "tags": [
           "Admin"
         ],
@@ -2330,16 +2576,21 @@
           }
         ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
                 "properties": {
                   "fullName": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 150
                   },
                   "phone": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 30,
+                    "pattern": "^\\+?[0-9 ().-]{6,30}$"
                   },
                   "isActive": {
                     "type": "boolean"
@@ -2361,7 +2612,7 @@
             }
           },
           "400": {
-            "description": "Validation failed",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2371,7 +2622,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2381,7 +2632,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (ADMIN role required)",
+            "description": "ADMIN role required, or an admin tried to deactivate their own account",
             "content": {
               "application/json": {
                 "schema": {
@@ -2392,6 +2643,84 @@
           },
           "404": {
             "description": "User not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/doctors/{id}/verify": {
+      "post": {
+        "summary": "Verify a doctor (ADMIN)",
+        "description": "Makes the doctor publicly visible and able to publish availability. `id` is the doctor profile id (not the user id). Idempotent: verifying again keeps the first timestamp.",
+        "tags": [
+          "Admin"
+        ],
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Doctor profile id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Doctor verified",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifiedDoctorResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "ADMIN role required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Doctor not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -2420,6 +2749,7 @@
             "in": "query",
             "schema": {
               "type": "integer",
+              "minimum": 1,
               "default": 1
             }
           },
@@ -2428,6 +2758,8 @@
             "in": "query",
             "schema": {
               "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
               "default": 10
             }
           },
@@ -2439,8 +2771,10 @@
               "enum": [
                 "PENDING",
                 "CONFIRMED",
+                "CANCELLED",
                 "COMPLETED",
-                "CANCELLED"
+                "EXPIRED",
+                "NO_SHOW"
               ]
             }
           },
@@ -2473,7 +2807,7 @@
             }
           },
           "400": {
-            "description": "Validation failed",
+            "description": "Validation failed (`validation_error`) or malformed request (`bad_request`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2483,7 +2817,7 @@
             }
           },
           "401": {
-            "description": "Unauthorized",
+            "description": "Missing or invalid access token, or deactivated account (`unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2493,7 +2827,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (ADMIN role required)",
+            "description": "ADMIN role required",
             "content": {
               "application/json": {
                 "schema": {

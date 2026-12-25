@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { setupTestDatabase, teardownTestDatabase, prisma } from '../helpers/db.js';
-import { createAuthenticatedUser, refreshRequest, sha256 } from '../helpers/auth.js';
+import {
+  createAuthenticatedUser,
+  extractRefreshToken,
+  refreshRequest,
+  sha256,
+} from '../helpers/auth.js';
 
 before(setupTestDatabase);
 after(teardownTestDatabase);
@@ -30,14 +35,18 @@ describe('concurrent refresh with the same token', () => {
       'exactly one of the two concurrent refreshes should succeed'
     );
 
-    const winner = winnerResponse.status === 200 ? winnerResponse : loserResponse;
+    const [winner, loser] =
+      winnerResponse.status === 200
+        ? [winnerResponse, loserResponse]
+        : [loserResponse, winnerResponse];
     assert.equal(winner.body.status, 'success');
-    assert.equal(typeof winner.body.data.refreshToken, 'string');
-    assert.equal(loserResponse.body.message, 'Invalid refresh token');
+    const winnerToken = extractRefreshToken(winner);
+    assert.equal(typeof winnerToken, 'string');
+    assert.equal(loser.body.message, 'Invalid refresh token');
 
     // The same raw token must not be rotated twice: only ONE new family
     // member exists (the original row + the single replacement).
-    const newTokenHash = sha256(winner.body.data.refreshToken);
+    const newTokenHash = sha256(winnerToken);
     const familyRows = await prisma.refreshToken.findMany({
       where: { user_id: user.userId },
     });
@@ -54,7 +63,7 @@ describe('concurrent refresh with the same token', () => {
 
     // End-to-end proof that the chain is dead: even the winner's fresh
     // token no longer works.
-    const postRace = await refreshRequest(winner.body.data.refreshToken);
+    const postRace = await refreshRequest(winnerToken);
     assert.equal(postRace.status, 401);
   });
 });

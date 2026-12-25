@@ -1,9 +1,10 @@
 import prisma from '../lib/prisma.js';
+import { toSkipTake } from '../utils/pagination.js';
+import { notStartedFilter, startedFilter } from './availability.repository.js';
 
-// Relations every appointment response needs, and nothing more:
-// the patient's and doctor's display names, the doctor's specialty, and the
-// booked slot's wall-clock values. Auth state (password hashes, lockout
-// counters) never leaves the repository for these queries.
+export const ACTIVE_STATUSES = ['PENDING', 'CONFIRMED'];
+
+// Relations every appointment response needs, and nothing more.
 const publicInclude = {
   patient: { select: { id: true, user: { select: { full_name: true } } } },
   doctor: {
@@ -16,32 +17,14 @@ const publicInclude = {
   availability: { select: { id: true, date: true, start_time: true, end_time: true } },
 };
 
-/**
- * One appointment with its response relations.
- * Used by GET /appointments/:id and the status-update flow.
- */
-export const findById = (id, client = prisma) => {
-  return client.appointment.findUnique({
-    where: { id },
-    include: publicInclude,
-  });
-};
+export const findById = (id, client = prisma) =>
+  client.appointment.findUnique({ where: { id }, include: publicInclude });
 
 /**
- * Paginated appointment list for one owner with an optional status filter.
- *
- * The ownership filter is part of the database query — exactly one of
- * patientId/doctorId is supplied by the service after resolving the
- * authenticated user's profile row. Filtering, pagination and counting all
- * happen in SQL; rows are never post-filtered in JavaScript. Ordered by the
- * slot's date then start time so the list reads chronologically.
+ * Paginated appointments, chronological by slot. The ownership filter
+ * (patientId or doctorId) is part of the SQL query, never applied in JS.
  */
-export const findMany = async (
-  { patientId, doctorId, status, page = 1, limit = 10 },
-  client = prisma
-) => {
-  const skip = (page - 1) * limit;
-
+export const findMany = async ({ patientId, doctorId, status, page, limit }, client = prisma) => {
   const where = {
     ...(patientId && { patient_id: patientId }),
     ...(doctorId && { doctor_id: doctorId }),
@@ -51,8 +34,7 @@ export const findMany = async (
   const [appointments, total] = await Promise.all([
     client.appointment.findMany({
       where,
-      skip,
-      take: limit,
+      ...toSkipTake({ page, limit }),
       orderBy: [
         { availability: { date: 'asc' } },
         { availability: { start_time: 'asc' } },
@@ -63,33 +45,51 @@ export const findMany = async (
     client.appointment.count({ where }),
   ]);
 
-  return {
-    appointments,
-    total,
-  };
+  return { appointments, total };
 };
 
-/**
- * Create an appointment inside a booking transaction.
- * The slot has already been claimed (AVAILABLE → BOOKED) by the caller.
- */
-export const create = (data, client = prisma) => {
-  return client.appointment.create({
-    data,
-    include: publicInclude,
-  });
-};
+/** Insert inside the booking transaction, after the slot has been claimed. */
+export const create = (data, client = prisma) =>
+  client.appointment.create({ data, include: publicInclude });
 
 /**
- * Conditional status transition: only moves the appointment when its current
- * status still matches. Returns the update count — a count of 0 means a
- * concurrent request changed the status first and the caller must treat the
- * transition as invalid. The row lock taken by the UPDATE also serializes
- * concurrent transitions on the same appointment.
+ * Compare-and-set status transition: moves the appointment only while its
+ * status is still `fromStatus`. A count of 0 means a concurrent request won.
  */
-export const updateStatusIfCurrent = ({ id, fromStatuses, toStatus }, client = prisma) => {
-  return client.appointment.updateMany({
-    where: { id, status: { in: fromStatuses } },
+export const updateStatusIfCurrent = ({ id, fromStatus, toStatus }, client = prisma) =>
+  client.appointment.updateMany({
+    where: { id, status: fromStatus },
     data: { status: toStatus },
   });
-};
+
+/**
+ * Active appointments whose slot has not started, for one patient or doctor.
+ * Used when an account is deactivated.
+ */
+export const findUpcomingActive = ({ patientId, doctorId, now }, client = prisma) =>
+  client.appointment.findMany({
+    where: {
+      ...(patientId && { patient_id: patientId }),
+      ...(doctorId && { doctor_id: doctorId }),
+      status: { in: ACTIVE_STATUSES },
+      availability: notStartedFilter(now),
+    },
+    select: { id: true, availability_id: true },
+  });
+
+/** Cancel the given appointments if they are still active. */
+export const cancelActive = (ids, client = prisma) =>
+  client.appointment.updateMany({
+    where: { id: { in: ids }, status: { in: ACTIVE_STATUSES } },
+    data: { status: 'CANCELLED' },
+  });
+
+/**
+ * PENDING appointments whose slot started without confirmation become
+ * EXPIRED. Idempotent: re-running matches nothing new.
+ */
+export const expireStalePending = (now = new Date(), client = prisma) =>
+  client.appointment.updateMany({
+    where: { status: 'PENDING', availability: startedFilter(now) },
+    data: { status: 'EXPIRED' },
+  });

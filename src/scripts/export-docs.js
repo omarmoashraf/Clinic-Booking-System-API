@@ -1,24 +1,13 @@
 import fs from 'node:fs/promises';
-import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openApiSpec } from '../docs/openapi.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const docsDir = path.resolve(__dirname, '../../docs');
+/**
+ * Write the OpenAPI document served at /api/docs.json to docs/openapi.json,
+ * so the contract is reviewable in Git and usable without a running server.
+ * CI fails if the committed file is stale (`npm run export:docs` + git diff).
+ */
+const target = fileURLToPath(new URL('../../docs/openapi.json', import.meta.url));
 
-async function exportDocs() {
-  const jsonContent = JSON.stringify(openApiSpec, null, 2);
-  
-  const openApiPath = path.join(docsDir, 'openapi.json');
-
-  await fs.writeFile(openApiPath, jsonContent + '\n', 'utf-8');
-
-  console.log(`✅ OpenAPI contract exported to ${openApiPath}`);
-}
-
-exportDocs().catch((err) => {
-  console.error('❌ Failed to export docs:', err);
-  process.exit(1);
-});
-
+await fs.writeFile(target, `${JSON.stringify(openApiSpec, null, 2)}\n`, 'utf8');
+process.stdout.write(`OpenAPI contract exported to ${target}\n`);

@@ -1,52 +1,28 @@
 /**
- * Validation middleware factory
+ * Validation middleware factory.
  *
- * Accepts either:
- *   - a Zod object whose shape has body/params/query keys
- *     (e.g. z.object({ body: z.object({...}) })), or
- *   - a plain object with optional Zod schemas:
- *     { body?: ZodSchema, params?: ZodSchema, query?: ZodSchema }
- *
- * For each schema provided, validates the corresponding request property
- * and replaces it with the parsed (transformed) result.
- * On validation failure, passes the error to the centralized error
- * middleware, which converts ZodError into a ValidationError response.
- *
- * Example:
- *   router.post('/appointments',
- *     validate(appointmentSchema),
- *     controller.createAppointment
- *   );
+ * `schemas` is `{ body?, params?, query? }`, each a Zod schema. Each present
+ * section is parsed and replaced with the parsed (coerced, defaulted,
+ * stripped) value; a ZodError reaches the error handler as a 400.
  */
-const validate = (schemas) => {
-  const sections = schemas && schemas.shape ? schemas.shape : schemas;
-
-  return (req, res, next) => {
-    try {
-      if (sections.body) {
-        req.body = sections.body.parse(req.body);
-      }
-
-      if (sections.params) {
-        req.params = sections.params.parse(req.params);
-      }
-
-      if (sections.query) {
-        const parsedQuery = sections.query.parse(req.query);
-
-        Object.defineProperty(req, 'query', {
-          value: parsedQuery,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      }
-
-      next();
-    } catch (error) {
-      next(error);
-    }
-  };
+const validate = (schemas) => (req, res, next) => {
+  if (schemas.body) {
+    req.body = schemas.body.parse(req.body ?? {});
+  }
+  if (schemas.params) {
+    req.params = schemas.params.parse(req.params);
+  }
+  if (schemas.query) {
+    // Express 5 exposes req.query through a getter; redefine it to hold the
+    // parsed value.
+    Object.defineProperty(req, 'query', {
+      value: schemas.query.parse(req.query),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  next();
 };
 
 export default validate;

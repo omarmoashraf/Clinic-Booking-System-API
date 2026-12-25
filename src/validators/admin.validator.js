@@ -1,40 +1,40 @@
 import { z } from 'zod';
+import { fullName, idParams, pagination, phone, uuid } from './common.js';
 
-const uuidSchema = z.string().uuid('Invalid UUID format');
+const booleanQuery = z
+  .enum(['true', 'false'], { message: 'must be true or false' })
+  .transform((value) => value === 'true');
 
 export const listAdminUsersSchema = {
   query: z.object({
-    page: z.coerce.number().int().min(1).default(1),
-    limit: z.coerce.number().int().min(1).max(100).default(10),
+    ...pagination,
     role: z.enum(['PATIENT', 'DOCTOR', 'ADMIN']).optional(),
-    isActive: z
-      .string()
-      .optional()
-      .transform((val) => {
-        if (val === 'true') return true;
-        if (val === 'false') return false;
-        return undefined;
-      }),
+    isActive: booleanQuery.optional(),
+    // Only meaningful for doctors: filter by verification state.
+    isVerified: booleanQuery.optional(),
   }),
 };
 
 export const updateAdminUserSchema = {
-  params: z.object({
-    id: uuidSchema,
-  }),
+  params: idParams,
   body: z.object({
-    fullName: z.string().trim().min(1, 'fullName cannot be empty').max(150).optional(),
-    phone: z.string().trim().max(30).optional(),
+    fullName: fullName.optional(),
+    phone: phone.optional(),
     isActive: z.boolean().optional(),
   }),
 };
 
+export const verifyDoctorSchema = {
+  params: idParams,
+};
+
 export const listAdminAppointmentsSchema = {
   query: z.object({
-    page: z.coerce.number().int().min(1).default(1),
-    limit: z.coerce.number().int().min(1).max(100).default(10),
-    status: z.enum(['PENDING', 'CONFIRMED', 'COMPLETED', 'CANCELLED']).optional(),
-    doctorId: uuidSchema.optional(),
-    patientId: uuidSchema.optional(),
+    ...pagination,
+    status: z
+      .enum(['PENDING', 'CONFIRMED', 'COMPLETED', 'CANCELLED', 'EXPIRED', 'NO_SHOW'])
+      .optional(),
+    doctorId: uuid('doctorId').optional(),
+    patientId: uuid('patientId').optional(),
   }),
 };

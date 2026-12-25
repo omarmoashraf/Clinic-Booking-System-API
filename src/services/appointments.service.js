@@ -1,74 +1,79 @@
-import { Prisma } from '../generated/prisma/client.ts';
-import prisma from '../lib/prisma.js';
+import { ConflictError, ForbiddenError, NotFoundError } from '../errors/AppError.js';
+import { isUniqueViolation } from '../lib/db-errors.js';
+import { withTransaction } from '../lib/transaction.js';
 import * as appointmentRepo from '../repositories/appointment.repository.js';
 import * as availabilityRepo from '../repositories/availability.repository.js';
-import * as patientRepo from '../repositories/patient.repository.js';
 import * as doctorRepo from '../repositories/doctor.repository.js';
-import { ConflictError, ForbiddenError, NotFoundError } from '../errors/AppError.js';
-import { hasSlotStarted, isSlotPast } from '../utils/clinic-time.js';
+import * as patientRepo from '../repositories/patient.repository.js';
+import { toPublicAppointment } from '../serializers/index.js';
+import { hasSlotStarted } from '../utils/clinic-time.js';
+import { paginationMeta } from '../utils/pagination.js';
+
+const BEFORE_START = 'BEFORE_START';
+const AFTER_START = 'AFTER_START';
 
 /**
- * Appointment lifecycle state machine (docs/API.md):
- *   PENDING   → CONFIRMED | CANCELLED
- *   CONFIRMED → COMPLETED | CANCELLED
- * COMPLETED and CANCELLED are terminal. Any other transition is a 409.
+ * Appointment lifecycle (docs/adr/0002-appointment-lifecycle.md).
+ *
+ * TRANSITIONS[from][to] = who may request it, and when relative to the
+ * slot's start in clinic time. Anything not listed is an invalid transition.
+ *
+ *   PENDING   ─confirm (doctor, before start)──────────▶ CONFIRMED
+ *   PENDING   ─cancel (patient|doctor, before start)───▶ CANCELLED
+ *   CONFIRMED ─cancel (patient|doctor, before start)───▶ CANCELLED
+ *   CONFIRMED ─complete (doctor, after start)──────────▶ COMPLETED
+ *   CONFIRMED ─no-show (doctor, after start)───────────▶ NO_SHOW
+ *   PENDING   ─maintenance job, after start────────────▶ EXPIRED
+ *
+ * CANCELLED, COMPLETED, NO_SHOW and EXPIRED are terminal.
  */
-const ALLOWED_TRANSITIONS = {
-  PENDING: ['CONFIRMED', 'CANCELLED'],
-  CONFIRMED: ['COMPLETED', 'CANCELLED'],
-  COMPLETED: [],
-  CANCELLED: [],
+const TRANSITIONS = {
+  PENDING: {
+    CONFIRMED: { actors: ['DOCTOR'], when: BEFORE_START },
+    CANCELLED: { actors: ['PATIENT', 'DOCTOR'], when: BEFORE_START },
+  },
+  CONFIRMED: {
+    CANCELLED: { actors: ['PATIENT', 'DOCTOR'], when: BEFORE_START },
+    COMPLETED: { actors: ['DOCTOR'], when: AFTER_START },
+    NO_SHOW: { actors: ['DOCTOR'], when: AFTER_START },
+  },
 };
 
+const invalidTransition = (from, to) =>
+  new ConflictError(`Cannot change appointment status from ${from} to ${to}`);
+
 /**
- * Public shape of an appointment per docs/API.md. Slot wall-clock values use
- * the same serialization as the availability module (DATE columns come back
- * at UTC midnight and TIME columns anchored at the epoch, so slicing their
- * ISO strings yields the exact clinic-local values independent of the
- * server's timezone). No account/auth internals are ever included.
+ * Resolve the actor's own profile into an ownership filter
+ * ({ patientId } or { doctorId }). Only PATIENT and DOCTOR own appointments;
+ * any other role reaching this is a programming error, not a 404.
  */
-const toDateOnly = (date) => date.toISOString().slice(0, 10);
-const toTimeOnly = (time) => time.toISOString().slice(11, 16);
+const resolveOwnership = async (user) => {
+  switch (user.role) {
+    case 'PATIENT': {
+      const patient = await patientRepo.findByUserId(user.id);
+      if (!patient) throw new NotFoundError('Patient');
+      return { patientId: patient.id };
+    }
+    case 'DOCTOR': {
+      const doctor = await doctorRepo.findByUserId(user.id);
+      if (!doctor) throw new NotFoundError('Doctor');
+      return { doctorId: doctor.id };
+    }
+    default:
+      throw new ForbiddenError('Only patients and doctors own appointments');
+  }
+};
 
-export const toPublicAppointment = (appointment) => ({
-  id: appointment.id,
-  status: appointment.status,
-  notes: appointment.notes,
-  createdAt: appointment.created_at,
-  updatedAt: appointment.updated_at,
-  patient: {
-    id: appointment.patient.id,
-    fullName: appointment.patient.user.full_name,
-  },
-  doctor: {
-    id: appointment.doctor.id,
-    fullName: appointment.doctor.user.full_name,
-    specialty: appointment.doctor.specialty,
-  },
-  availability: {
-    id: appointment.availability.id,
-    date: toDateOnly(appointment.availability.date),
-    startTime: toTimeOnly(appointment.availability.start_time),
-    endTime: toTimeOnly(appointment.availability.end_time),
-  },
-});
+const isOwner = (ownership, appointment) =>
+  ownership.patientId === appointment.patient_id || ownership.doctorId === appointment.doctor_id;
 
 /**
- * Book an available slot for the authenticated patient.
+ * Book a slot for the authenticated patient.
  *
- * Ownership is derived entirely from server-side state:
- *   req.user → Patient row → appointment.patient_id; the doctor comes from
- * the selected Availability row — never from client input.
- *
- * The claim and the insert run inside ONE transaction:
- *   1. conditionally UPDATE the slot AVAILABLE → BOOKED (row lock; loses to
- *      a concurrent booking by matching zero rows), then
- *   2. INSERT the PENDING appointment.
- *
- * The partial unique index on active appointments is the database-level
- * backstop: if two transactions ever raced past step 1, the second INSERT
- * would violate it. That expected violation is mapped to the same friendly
- * 409 instead of surfacing raw Prisma errors or a 500.
+ * The patient comes from req.user and the doctor from the slot row — never
+ * from client input. The claim (AVAILABLE → BOOKED) and the insert share one
+ * transaction; the partial unique index on active appointments is the
+ * database backstop, and its violation maps to the same 409.
  */
 export const book = async (userId, { availabilityId, notes }) => {
   const patient = await patientRepo.findByUserId(userId);
@@ -76,15 +81,9 @@ export const book = async (userId, { availabilityId, notes }) => {
     throw new NotFoundError('Patient');
   }
 
-  const slot = await availabilityRepo.findById(availabilityId);
-  if (!slot) {
-    throw new NotFoundError('Availability');
-  }
-
-  // A deactivated doctor is hidden from the public directory, so their
-  // slots are treated as not found as well.
-  const doctor = await doctorRepo.findActiveById(slot.doctor_id);
-  if (!doctor) {
+  const slot = await availabilityRepo.findLiveById(availabilityId);
+  // Slots of inactive or unverified doctors are as invisible as deleted ones.
+  if (!slot || !(await doctorRepo.findPublicById(slot.doctor_id))) {
     throw new NotFoundError('Availability');
   }
 
@@ -93,12 +92,11 @@ export const book = async (userId, { availabilityId, notes }) => {
   }
 
   try {
-    const appointment = await prisma.$transaction(async (tx) => {
+    const appointment = await withTransaction(async (tx) => {
       const claimed = await availabilityRepo.claimAvailableSlot(slot.id, tx);
       if (claimed.count === 0) {
         throw new ConflictError('Appointment slot is already booked');
       }
-
       return appointmentRepo.create(
         {
           availability_id: slot.id,
@@ -109,53 +107,33 @@ export const book = async (userId, { availabilityId, notes }) => {
         tx
       );
     });
-
     return toPublicAppointment(appointment);
   } catch (error) {
-    // Two bookings of the same slot raced all the way to the database and
-    // the partial unique index rejected the loser — an expected conflict,
-    // not a server error.
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === 'P2002'
-    ) {
+    if (isUniqueViolation(error)) {
       throw new ConflictError('Appointment slot is already booked');
     }
     throw error;
   }
 };
 
-/**
- * List the authenticated user's own appointments (as patient or as doctor).
- * The ownership filter is resolved from req.user's profile row and applied
- * by the database query, never by filtering rows in JavaScript.
- */
+/** The authenticated patient's or doctor's own appointments. */
 export const listMine = async (user, { page, limit, status }) => {
-  const ownerFilter = await resolveOwnerFilter(user);
-
+  const ownership = await resolveOwnership(user);
   const { appointments, total } = await appointmentRepo.findMany({
-    ...ownerFilter,
+    ...ownership,
     status,
     page,
     limit,
   });
-
   return {
     appointments: appointments.map(toPublicAppointment),
-    meta: {
-      page,
-      limit,
-      total,
-      totalPages: Math.ceil(total / limit),
-    },
+    meta: paginationMeta({ page, limit, total }),
   };
 };
 
 /**
- * Fetch one appointment with ownership enforcement.
- * ADMIN may view any appointment; PATIENT/DOCTOR only their own. A missing
- * appointment and a foreign appointment are distinguishable states here
- * (404 vs 403) but the response never leaks another user's data.
+ * One appointment. ADMIN may read any; patients and doctors only their own.
+ * A foreign appointment is 403 (not 404) but its data is never returned.
  */
 export const getById = async (user, id) => {
   const appointment = await appointmentRepo.findById(id);
@@ -164,12 +142,8 @@ export const getById = async (user, id) => {
   }
 
   if (user.role !== 'ADMIN') {
-    const ownerFilter = await resolveOwnerFilter(user);
-    const isOwner =
-      (ownerFilter.patientId && ownerFilter.patientId === appointment.patient_id) ||
-      (ownerFilter.doctorId && ownerFilter.doctorId === appointment.doctor_id);
-
-    if (!isOwner) {
+    const ownership = await resolveOwnership(user);
+    if (!isOwner(ownership, appointment)) {
       throw new ForbiddenError('You can only view your own appointments');
     }
   }
@@ -178,20 +152,13 @@ export const getById = async (user, id) => {
 };
 
 /**
- * Controlled status transition on one of the actor's own appointments.
+ * Apply a status transition to one of the actor's own appointments.
  *
- * Role rules (docs/API.md):
- *   - DOCTOR may apply any valid transition on their own appointments;
- *   - PATIENT may only CANCEL their own appointments (confirm/complete
- *     attempts are a permission violation → 403, not a state conflict).
- *
- * Past-appointment immutability (PRD): once the slot has fully elapsed in
- * clinic time (Africa/Cairo) the appointment can no longer be modified —
- * except that its own doctor may still mark a CONFIRMED appointment
- * COMPLETED.
- *
- * Cancellation additionally releases the slot inside the same transaction,
- * so the appointment and the slot can never disagree about the release.
+ * Checks, in order: existence (404) → actor may ever request this status
+ * (403) → ownership (403) → transition exists from the current status (409)
+ * → timing relative to slot start (409). The write is a compare-and-set, so a
+ * concurrent transition makes this one fail with 409 instead of overwriting.
+ * Cancellation releases the slot in the same transaction.
  */
 export const updateStatus = async (user, id, requestedStatus) => {
   const appointment = await appointmentRepo.findById(id);
@@ -199,107 +166,75 @@ export const updateStatus = async (user, id, requestedStatus) => {
     throw new NotFoundError('Appointment');
   }
 
-  if (user.role === 'PATIENT') {
-    if (requestedStatus !== 'CANCELLED') {
-      throw new ForbiddenError('Patients can only cancel their own appointments');
-    }
-    const patient = await patientRepo.findByUserId(user.id);
-    if (!patient) {
-      throw new NotFoundError('Patient');
-    }
+  if (user.role === 'PATIENT' && requestedStatus !== 'CANCELLED') {
+    throw new ForbiddenError('Patients can only cancel their own appointments');
+  }
 
-    if (appointment.patient_id !== patient.id) {
-      throw new ForbiddenError('You can only manage your own appointments');
-    }
-  } else {
-    const doctor = await doctorRepo.findByUserId(user.id);
-    if (!doctor) {
-      throw new NotFoundError('Doctor');
-    }
-
-    if (appointment.doctor_id !== doctor.id) {
-      throw new ForbiddenError('You can only manage your own appointments');
-    }
+  const ownership = await resolveOwnership(user);
+  if (!isOwner(ownership, appointment)) {
+    throw new ForbiddenError('You can only manage your own appointments');
   }
 
   const currentStatus = appointment.status;
-  if (!ALLOWED_TRANSITIONS[currentStatus].includes(requestedStatus)) {
+  const rule = TRANSITIONS[currentStatus]?.[requestedStatus];
+  if (!rule || !rule.actors.includes(user.role)) {
+    throw invalidTransition(currentStatus, requestedStatus);
+  }
+
+  const started = hasSlotStarted(appointment.availability);
+  if (rule.when === BEFORE_START && started) {
     throw new ConflictError(
-      `Cannot change appointment status from ${currentStatus} to ${requestedStatus}`
+      `The appointment's slot has already started; it can no longer be ${requestedStatus.toLowerCase()}`
+    );
+  }
+  if (rule.when === AFTER_START && !started) {
+    throw new ConflictError(
+      `An appointment can only be marked ${requestedStatus} once its slot has started`
     );
   }
 
-  const past = isSlotPast(appointment.availability);
-  const doctorCompletionException =
-    user.role === 'DOCTOR' &&
-    currentStatus === 'CONFIRMED' &&
-    requestedStatus === 'COMPLETED';
-
-  if (past && !doctorCompletionException) {
-    throw new ConflictError(
-      'Past appointments cannot be modified except by marking them completed'
+  await withTransaction(async (tx) => {
+    const updated = await appointmentRepo.updateStatusIfCurrent(
+      { id: appointment.id, fromStatus: currentStatus, toStatus: requestedStatus },
+      tx
     );
-  }
+    if (updated.count === 0) {
+      throw invalidTransition(currentStatus, requestedStatus);
+    }
 
-  if (requestedStatus === 'CANCELLED') {
-    await prisma.$transaction(async (tx) => {
-      // Conditional update: a concurrent cancel/confirm/complete that won
-      // the row lock first makes this match zero rows.
-      const updated = await appointmentRepo.updateStatusIfCurrent(
-        { id: appointment.id, fromStatuses: [currentStatus], toStatus: 'CANCELLED' },
-        tx
-      );
-      if (updated.count === 0) {
-        throw new ConflictError(
-          `Cannot change appointment status from ${currentStatus} to ${requestedStatus}`
-        );
-      }
-
-      // Guarded release: refuses if any OTHER active appointment already
-      // references the slot, so this cannot undo a concurrent re-booking.
-      const released = await availabilityRepo.releaseBookedSlot(
-        { availabilityId: appointment.availability_id, exceptAppointmentId: appointment.id },
-        tx
-      );
+    if (requestedStatus === 'CANCELLED') {
+      const released = await availabilityRepo.releaseSlots([appointment.availability_id], tx);
       if (released.count === 0) {
         throw new ConflictError('Failed to release the appointment slot');
       }
-    });
-  } else {
-    const updated = await appointmentRepo.updateStatusIfCurrent({
-      id: appointment.id,
-      fromStatuses: [currentStatus],
-      toStatus: requestedStatus,
-    });
-    if (updated.count === 0) {
-      throw new ConflictError(
-        `Cannot change appointment status from ${currentStatus} to ${requestedStatus}`
-      );
     }
-  }
+  });
 
-  const refreshed = await appointmentRepo.findById(appointment.id);
-  return toPublicAppointment(refreshed);
+  return toPublicAppointment(await appointmentRepo.findById(appointment.id));
 };
 
 /**
- * Resolve req.user's role profile into a database-level ownership filter:
- *   PATIENT → { patientId }, DOCTOR → { doctorId }. ADMIN never reaches
- * this helper (handled per-endpoint). A missing profile row is the same
- * integrity error the patients/doctors modules surface (404).
+ * Cancel the upcoming active appointments of a patient or doctor and release
+ * their slots, inside the caller's transaction. Used by account
+ * deactivation so no future booking is left pointing at an unusable account.
+ * Returns the number of appointments cancelled.
  */
-async function resolveOwnerFilter(user) {
-  if (user.role === 'PATIENT') {
-    const patient = await patientRepo.findByUserId(user.id);
-    if (!patient) {
-      throw new NotFoundError('Patient');
-    }
-    return { patientId: patient.id };
+export const cancelUpcomingFor = async ({ patientId, doctorId }, tx) => {
+  const upcoming = await appointmentRepo.findUpcomingActive({ patientId, doctorId }, tx);
+  if (upcoming.length === 0) {
+    return 0;
   }
+  const { count } = await appointmentRepo.cancelActive(
+    upcoming.map((appointment) => appointment.id),
+    tx
+  );
+  await availabilityRepo.releaseSlots(
+    upcoming.map((appointment) => appointment.availability_id),
+    tx
+  );
+  return count;
+};
 
-  const doctor = await doctorRepo.findByUserId(user.id);
-  if (!doctor) {
-    throw new NotFoundError('Doctor');
-  }
-  return { doctorId: doctor.id };
-}
+/** Maintenance: expire PENDING appointments whose slot started unconfirmed. */
+export const expireStalePending = async (now = new Date()) =>
+  (await appointmentRepo.expireStalePending(now)).count;

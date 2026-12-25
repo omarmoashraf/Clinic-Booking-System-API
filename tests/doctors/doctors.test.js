@@ -29,13 +29,23 @@ import {
 
 const BASE = '/api/v1/doctors';
 
-const listRequest = (query) => request(app).get(BASE).query(query ?? {});
+const listRequest = (query) =>
+  request(app)
+    .get(BASE)
+    .query(query ?? {});
 const getByIdRequest = (id) => request(app).get(`${BASE}/${id}`);
 const updateMeRequest = (body, token) =>
-  request(app).patch(`${BASE}/me`).send(body).auth(token ?? '', { type: 'bearer' });
+  request(app)
+    .patch(`${BASE}/me`)
+    .send(body)
+    .auth(token ?? '', { type: 'bearer' });
 
-/** Register a DOCTOR through the API (creates User + Doctor) and return the user id. */
-async function registerDoctor(fullName, specialtyId) {
+/**
+ * Register a DOCTOR through the API (creates User + Doctor) and return the
+ * user id. The doctor is then verified directly in the database (admin
+ * verification has its own tests) unless `verified: false`.
+ */
+async function registerDoctor(fullName, specialtyId, { verified = true } = {}) {
   const response = await registerRequest({
     email: uniqueEmail('doctor'),
     password: TEST_PASSWORD,
@@ -48,6 +58,12 @@ async function registerDoctor(fullName, specialtyId) {
     201,
     `test setup: doctor registration failed: ${JSON.stringify(response.body)}`
   );
+  if (verified) {
+    await prisma.doctor.update({
+      where: { user_id: response.body.data.id },
+      data: { verified_at: new Date() },
+    });
+  }
   return response.body.data.id;
 }
 
@@ -112,10 +128,12 @@ describe('GET /api/v1/doctors', () => {
     assert.equal(response.body.status, 'success');
     assert.ok(Array.isArray(response.body.data));
     assert.ok(response.body.meta);
-    assert.deepEqual(
-      Object.keys(response.body.meta).sort(),
-      ['limit', 'page', 'total', 'totalPages']
-    );
+    assert.deepEqual(Object.keys(response.body.meta).sort(), [
+      'limit',
+      'page',
+      'total',
+      'totalPages',
+    ]);
     assert.ok(response.body.data.length >= 8, 'seeded doctors are visible anonymously');
 
     const row = response.body.data[0];
@@ -173,10 +191,10 @@ describe('GET /api/v1/doctors', () => {
 
     assert.equal(response.status, 200);
     assert.equal(response.body.meta.total, 2);
-    assert.deepEqual(
-      response.body.data.map((d) => d.fullName).sort(),
-      [`${nf} Derm A`, `${nf} Derm B`]
-    );
+    assert.deepEqual(response.body.data.map((d) => d.fullName).sort(), [
+      `${nf} Derm A`,
+      `${nf} Derm B`,
+    ]);
 
     // The unrelated specialty's doctor must not leak into another filter's result.
     assert.ok(!JSON.stringify(response.body).includes(`${nf} Outsider`));
@@ -222,7 +240,12 @@ describe('GET /api/v1/doctors/:id', () => {
     assert.equal(response.status, 200);
     assert.equal(response.body.status, 'success');
     assert.deepEqual(Object.keys(response.body).sort(), ['data', 'status']);
-    assert.deepEqual(Object.keys(response.body.data).sort(), ['bio', 'fullName', 'id', 'specialty']);
+    assert.deepEqual(Object.keys(response.body.data).sort(), [
+      'bio',
+      'fullName',
+      'id',
+      'specialty',
+    ]);
     assert.equal(response.body.data.id, row.id);
     assert.equal(response.body.data.fullName, fullName);
     assert.deepEqual(response.body.data.specialty, { id: sharedSpec.id, name: sharedSpec.name });
@@ -252,7 +275,12 @@ describe('PATCH /api/v1/doctors/me', () => {
 
     assert.equal(response.status, 200);
     assert.equal(response.body.status, 'success');
-    assert.deepEqual(Object.keys(response.body.data).sort(), ['bio', 'fullName', 'id', 'specialty']);
+    assert.deepEqual(Object.keys(response.body.data).sort(), [
+      'bio',
+      'fullName',
+      'id',
+      'specialty',
+    ]);
     assert.equal(response.body.data.bio, bio);
 
     const row = await prisma.doctor.findUnique({ where: { user_id: doctor.userId } });
@@ -299,7 +327,11 @@ describe('PATCH /api/v1/doctors/me', () => {
     assert.equal(response.body.data.specialty.id, sharedSpec.id);
 
     const rowAfter = await doctorRowFor(doctor.userId);
-    assert.equal(rowAfter.updated_at.getTime(), rowBefore.updated_at.getTime(), 'no-op writes nothing');
+    assert.equal(
+      rowAfter.updated_at.getTime(),
+      rowBefore.updated_at.getTime(),
+      'no-op writes nothing'
+    );
   });
 
   it('returns 404 when specialtyId does not exist and leaves the profile unchanged', async () => {
@@ -336,7 +368,10 @@ describe('PATCH /api/v1/doctors/me', () => {
     const doctor = await createDoctorAccount(sharedSpec.id, `Dr. Unknown ${uid()}`);
     const bio = `Clean bio ${uid()}`;
 
-    const response = await updateMeRequest({ bio, role: 'ADMIN', is_active: false }, doctor.accessToken);
+    const response = await updateMeRequest(
+      { bio, role: 'ADMIN', is_active: false },
+      doctor.accessToken
+    );
 
     assert.equal(response.status, 200);
     assert.equal(response.body.data.bio, bio);
@@ -347,7 +382,9 @@ describe('PATCH /api/v1/doctors/me', () => {
   });
 
   it('rejects anonymous requests with 401', async () => {
-    const response = await request(app).patch(BASE + '/me').send({ bio: 'Anonymous bio' });
+    const response = await request(app)
+      .patch(BASE + '/me')
+      .send({ bio: 'Anonymous bio' });
     assert.equal(response.status, 401);
     assert.equal(response.body.status, 'unauthorized');
   });
@@ -365,7 +402,7 @@ describe('PATCH /api/v1/doctors/me', () => {
 });
 
 describe('doctor profile ownership', () => {
-  it('a doctor updating /me never touches another doctor\'s profile', async () => {
+  it("a doctor updating /me never touches another doctor's profile", async () => {
     const drA = await createDoctorAccount(sharedSpec.id, `Dr. Owner ${uid()}`);
     const drB = await createDoctorAccount(sharedSpec.id, `Dr. Bystander ${uid()}`);
     const bioA = `Owner's bio ${uid()}`;
@@ -408,7 +445,10 @@ describe('deactivated doctors are hidden from the public directory', () => {
 
     const list = await listRequest({ specialty: probe.id });
     assert.equal(list.status, 200);
-    assert.deepEqual(list.body.data.map((d) => d.id), [activeDoctorId]);
+    assert.deepEqual(
+      list.body.data.map((d) => d.id),
+      [activeDoctorId]
+    );
     assert.equal(list.body.meta.total, 1, 'the total must not count deactivated doctors');
 
     const detail = await getByIdRequest(inactiveDoctorId);
@@ -424,7 +464,48 @@ describe('deactivated doctors are hidden from the public directory', () => {
     await prisma.user.update({ where: { id: doctor.userId }, data: { is_active: true } });
 
     const list = await listRequest({ specialty: probe.id });
-    assert.deepEqual(list.body.data.map((d) => d.id), [doctorId]);
+    assert.deepEqual(
+      list.body.data.map((d) => d.id),
+      [doctorId]
+    );
     assert.equal((await getByIdRequest(doctorId)).status, 200);
+  });
+});
+
+describe('unverified doctors are hidden from the public directory', () => {
+  it('excludes a self-registered (unverified) doctor from GET /doctors and 404s the detail', async () => {
+    const probe = await createSpecialty(`Unverified Probe ${randomUUID()}`);
+    const verifiedUserId = await registerDoctor('Dr. Verified', probe.id);
+    const unverifiedUserId = await registerDoctor('Dr. Unverified', probe.id, { verified: false });
+    const verifiedId = (await doctorRowFor(verifiedUserId)).id;
+    const unverifiedId = (await doctorRowFor(unverifiedUserId)).id;
+
+    const list = await listRequest({ specialty: probe.id });
+    assert.deepEqual(
+      list.body.data.map((d) => d.id),
+      [verifiedId]
+    );
+    assert.equal(list.body.meta.total, 1);
+
+    assert.equal((await getByIdRequest(unverifiedId)).status, 404);
+    assert.equal((await request(app).get(`${BASE}/${unverifiedId}/availability`)).status, 404);
+  });
+
+  it('lets an unverified doctor log in and edit their profile, but not publish slots', async () => {
+    const doctor = await createAuthenticatedUser({
+      role: 'DOCTOR',
+      specialtyId: sharedSpec.id,
+      verified: false,
+    });
+
+    const profile = await updateMeRequest({ bio: 'Pending verification' }, doctor.accessToken);
+    assert.equal(profile.status, 200);
+
+    const slot = await request(app)
+      .post(`${BASE}/me/availability`)
+      .send({ date: '2031-01-10', startTime: '09:00', endTime: '09:30' })
+      .auth(doctor.accessToken, { type: 'bearer' });
+    assert.equal(slot.status, 403);
+    assert.equal(slot.body.status, 'forbidden');
   });
 });

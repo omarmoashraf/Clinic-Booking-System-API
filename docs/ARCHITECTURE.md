@@ -1,240 +1,223 @@
 # Clinic Booking API — Architecture
 
-## Overview
-
-The application is a single, modular Express.js service with clear separation of concerns between routing, HTTP handling, business logic, and data access. There is no microservices split, no dependency injection framework, and no generic repository abstraction beyond what genuinely simplifies data access — the goal is a structure that stays easy to follow while still keeping each layer's responsibility distinct.
+A single, modular Express 5 service on PostgreSQL (Prisma 7 with the `pg`
+driver adapter). There is no microservice split and no DI container. Each
+layer has one job, and the abstractions that exist are the ones the code
+actually needs. Significant decisions are recorded in [`docs/adr/`](adr/).
 
 ## Layers
 
-### Routes
-
-Responsible for:
-- Declaring endpoints and HTTP methods
-- Wiring up middleware (auth, validation) for each route
-- Delegating to the matching controller
-
-Routes contain no business logic and no direct database access — just endpoint definitions and middleware composition.
-
-### Controllers
-
-Responsible for:
-- Reading data from the HTTP request (params, query, body, authenticated user)
-- Calling the appropriate service method
-- Shaping and returning the HTTP response with the correct status code
-
-Controllers do not contain database queries or business rules — they translate between HTTP and the service layer.
-
-### Services
-
-Responsible for:
-- Business logic and business rules (e.g. checking a slot is available before booking, enforcing ownership)
-- Coordinating multiple repository calls, including transactions where necessary (e.g. booking an appointment)
-- Throwing custom application errors when a business rule is violated
-
-### Repositories
-
-Responsible for:
-- All Prisma queries for a given entity (e.g. `appointment.repository.js` wraps `prisma.appointment.*` calls)
-- Nothing else — no business logic, no request/response handling
-
-This layer exists because it keeps Prisma-specific query code in one place per entity, which makes services easier to read and test. It is intentionally thin — a wrapper around Prisma calls, not a generic/abstracted data-access framework.
-
-### Validators
-
-Responsible for:
-- Defining request validation schemas (Zod or Joi) for bodies, params, and query strings
-- Used by validation middleware to reject malformed requests before they reach a controller
-
-### Middleware
-
-- **Authentication:** verifies the JWT on protected routes and attaches the authenticated user to the request.
-- **Authorization:** checks the authenticated user's role against what a route requires.
-- **Validation:** runs a route's validator against the incoming request and returns a 400 on failure.
-- **Logging:** logs each request (method, path, status, duration) for observability.
-- **Error handling:** a single centralized middleware, registered last, that catches everything thrown upstream and formats the HTTP error response.
-
-### Errors
-
-A small set of custom error classes (e.g. `AppError`, `NotFoundError`, `ValidationError`, `UnauthorizedError`, `ForbiddenError`, `ConflictError`), each carrying an HTTP status code. Services throw these directly; the centralized error middleware maps them to responses. This avoids building an elaborate error hierarchy while still giving each failure case a clear, distinguishable type.
-
-### Configuration
-
-Environment variables are loaded once (via `dotenv`) and read through a single `config` module that validates and parses required variables at startup before exposing them as a typed-feeling object (e.g. `config.jwt.secret`, `config.db.url`). The JWT block (`config.jwt`) carries the signing secret and the access/refresh token lifetimes; the refresh lifetime is parsed to milliseconds for expiry calculation. Application modules, including the Prisma client setup, consume this config object rather than reading `process.env` directly. The Prisma CLI separately reads `DATABASE_URL` through `prisma.config.ts` because it runs outside the application process.
-
-### Lib
-
-Shared infrastructure that isn't a "layer" of its own: the Prisma client instance (instantiated once and exported), and any other small shared setup (e.g. the logger instance). Kept separate from `utils` (pure helper functions) to make the distinction between "infrastructure" and "helpers" explicit.
-
-## Request Lifecycle
-
-```text
-HTTP Request
-    ↓
-Express Router
-    ↓
-Logging Middleware
-    ↓
-Authentication Middleware (if route is protected)
-    ↓
-Authorization Middleware (if route is role-restricted)
-    ↓
-Validation Middleware
-    ↓
-Controller
-    ↓
-Service (business logic, ownership checks, transactions)
-    ↓
-Repository
-    ↓
-Prisma
-    ↓
-PostgreSQL
-    ↓
-Repository → Service → Controller
-    ↓
-HTTP Response
-    (or: thrown error → centralized error middleware → HTTP error response)
-```
-
-## Authentication Architecture
-
-The system uses short-lived access tokens (JWT) and rotating refresh tokens persisted in PostgreSQL:
-
-```text
-Login request
-→ Controller reads credentials
-→ AuthService verifies email/password (bcrypt compare)
-→ AuthService issues an access token (JWT: sub + role) and an opaque refresh token
-→ Refresh token SHA-256 hash persisted in "RefreshToken" (new rotation family)
-→ Response returns access token, refresh token, and user to the client
-
-Refresh request
-→ AuthService looks up the refresh token by hash
-→ Verifies it exists, is not revoked, has not expired, and the account is active
-→ Rotates: revokes the presented token and issues a new pair (atomic transaction)
-→ Reuse of an already-revoked token revokes the whole family (theft response)
-
-Logout request
-→ AuthService revokes the presented token's family (session chain ended)
-
-Subsequent requests
-→ Client sends "Authorization: Bearer <access token>"
-→ Authentication middleware verifies the token and confirms the user is still active
-→ Decoded { sub, role } attached to req.user as { id, role }
-→ Request proceeds to authorization/validation/controller
-```
-
-Access tokens live 15 minutes; refresh tokens 30 days. A deactivated account is rejected by the middleware on every protected request (the middleware always re-checks `is_active` against the database) and refresh refuses to issue tokens for it. All of the token, lockout, and revocation state is database-backed — no Redis or other infrastructure is required.
-
-Login failure handling: failed attempts are counted on the `"User"` row (5 attempts → 15 minute lock), and every login failure returns the same generic 401 to avoid user enumeration.
-
-### Password hashing
-
-`src/utils/hash.js` wraps bcrypt (cost factor 10). The service never sees plaintext passwords outside the hashing call, and the hash utility is the only module allowed to import bcrypt.
-
-## Authorization Architecture
-
-Role-based checks are implemented as a small middleware factory:
-
-```js
-// conceptual, not final implementation
-requireRole('DOCTOR')
-```
-
-applied per-route after the authentication middleware. It reads `req.user.role` (set by authentication) and rejects with a 403 if it doesn't match. Where a rule is about *ownership* rather than role (e.g. "a patient can only cancel their own appointment"), that check lives in the service layer, since it depends on data the middleware doesn't have — the role middleware only ever answers "is this user allowed to call this kind of endpoint at all."
-
-Roles: `PATIENT`, `DOCTOR`, `ADMIN`.
-
-Admin accounts have no HTTP creation endpoint. `npm run create-admin` bootstraps admin accounts from local environment variables (`ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_FULL_NAME`) and refuses to run in production, keeping privileged account provisioning outside the public API.
-
-## Error Handling Architecture
-
-- **Custom application errors** — thrown by services, each with a status code and message (e.g. `throw new ConflictError('Slot is already booked')`).
-- **Validation errors** — produced by the validation middleware when a Zod/Joi schema fails; formatted as a 400 with per-field messages.
-- **Authentication errors** — missing/invalid/expired token → 401.
-- **Authorization errors** — valid user, wrong role or not the resource owner → 403.
-- **Database errors** — unexpected Prisma errors (e.g. constraint violations not already caught by a service-level check) are caught and mapped to a generic 409/500 rather than leaking raw Prisma error details to the client.
-- **Unexpected errors** — anything uncaught is logged and returned as a generic 500 with no internal details exposed.
-
-All of the above are handled by one centralized error-handling middleware (registered after all routes), so no controller writes its own try/catch error-formatting logic — controllers/services simply throw, and Express's error-handling middleware (via `next(err)` or an async wrapper) catches it.
-
-## Folder Structure
-
 ```text
 src/
-├── config/
-│   └── index.js
-├── middlewares/
-│   ├── auth.middleware.js
-│   ├── role.middleware.js
-│   ├── validate.middleware.js
-│   ├── logger.middleware.js
-│   └── error.middleware.js
-├── routes/
-│   ├── auth.routes.js
-│   ├── doctors.routes.js
-│   ├── patients.routes.js
-│   ├── specialties.routes.js
-│   ├── availability.routes.js
-│   ├── appointments.routes.js
-│   ├── admin.routes.js
-│   ├── users.routes.js
-│   └── index.js
-├── controllers/
-│   ├── auth.controller.js
-│   ├── doctors.controller.js
-│   ├── patients.controller.js
-│   ├── specialties.controller.js
-│   ├── availability.controller.js
-│   ├── appointments.controller.js
-│   ├── admin.controller.js
-│   └── users.controller.js
-├── services/
-│   ├── auth.service.js
-│   ├── doctors.service.js
-│   ├── patients.service.js
-│   ├── specialties.service.js
-│   ├── availability.service.js
-│   ├── appointments.service.js
-│   ├── admin.service.js
-│   └── users.service.js
-├── repositories/
-│   ├── user.repository.js
-│   ├── refresh-token.repository.js
-│   ├── doctor.repository.js
-│   ├── patient.repository.js
-│   ├── specialty.repository.js
-│   ├── availability.repository.js
-│   └── appointment.repository.js
-├── validators/
-│   ├── auth.validator.js
-│   ├── doctor.validator.js
-│   ├── patient.validator.js
-│   ├── availability.validator.js
-│   └── appointment.validator.js
-├── errors/
-│   └── AppError.js  (+ NotFoundError, ValidationError, etc.)
-├── scripts/
-│   └── create-admin.js  (local-only admin bootstrap)
-├── utils/
-│   ├── hash.js  (bcrypt wrapper)
-│   └── jwt.js   (access-token sign/verify)
-├── lib/
-│   ├── prisma.js
-│   └── logger.js
-└── app.js
+├── server.js          process entry: listen, graceful shutdown, fatal handlers
+├── app.js             builds the Express app (no port), used by server.js and tests
+├── config/            env validation (Zod) → one config object
+├── routes/            one router per resource, mounted by routes/index.js at /api/v1
+├── middlewares/       request-logger, authenticate, requireRole, validate, rate limiters, error handler
+├── controllers/       HTTP ↔ service translation (no try/catch: Express 5 forwards rejections)
+├── services/          business rules, ownership checks, transactions
+├── repositories/      all Prisma queries, one module per entity; every function takes an optional tx client
+├── serializers/       the only place that decides which fields leave the API
+├── validators/        Zod schemas { body?, params?, query? }; shared pieces in common.js
+├── errors/            AppError hierarchy (statusCode + stable code)
+├── lib/               infrastructure: prisma client, logger, withTransaction, db-errors
+├── utils/             pure helpers: clinic-time, jwt, hash, pagination
+├── docs/              OpenAPI document (served at /api/docs)
+└── scripts/           create-admin, maintenance, check-db, export-docs
 ```
 
-Each feature (e.g. appointments) is represented by one file per layer — `appointments.routes.js`, `appointments.controller.js`, `appointments.service.js`, `appointment.repository.js`, `appointment.validator.js` — rather than a nested per-feature folder. At this project's size, flat files grouped by layer stay easier to navigate than deep per-feature nesting.
+| Layer        | Does                                                           | Never does                                      |
+| ------------ | -------------------------------------------------------------- | ----------------------------------------------- |
+| Routes       | Declare endpoints and compose middleware                       | Business logic, DB access                       |
+| Controllers  | Read `req`, call one service, write the response envelope      | Rules, queries, error formatting                |
+| Services     | Rules, ownership, state transitions, transactions              | Know about HTTP or Prisma (they import neither) |
+| Repositories | Prisma queries and filters (e.g. "live slot", "public doctor") | Rules, HTTP                                     |
+| Serializers  | Map rows to public shapes                                      | Queries                                         |
+| Validators   | Structural validation and coercion                             | Rules that need data (those are in services)    |
 
-## Design Principles
+Dependency direction is strictly downward: routes → controllers → services →
+repositories → `lib/prisma`. Services reach the database only through
+repositories and `lib/transaction.withTransaction`, and recognise database
+errors only through `lib/db-errors` (`isUniqueViolation`,
+`isExclusionViolation`, …). That keeps Prisma's error classes out of business
+code.
 
-- Separation of concerns between routing, HTTP handling, business logic, and data access
-- Single responsibility per module
-- Thin controllers — no business logic or database calls
-- Business logic and business rules live in services, not controllers or routes
-- Database access isolated to repositories
-- Validation happens at the boundary, before a request reaches a controller
-- Centralized, consistent error handling
-- Consistent API response shapes across all endpoints
-- No abstraction introduced without a concrete need for it in this project
+## Request lifecycle
+
+```text
+HTTP request
+  → helmet → CORS (explicit origin list, credentials)
+  → request-logger (request id: X-Request-Id in/out; one JSON log line on finish)
+  → express.json (100 kb) → cookie-parser
+  → /api/v1 router → resource router
+      → [rate limiter] → [authenticate] → [requireRole] → [validate]
+      → controller → service → repository → PostgreSQL
+  → response envelope { status: 'success', data, meta? }
+  (any throw/rejection) → error handler → { status: <code>, message, errors?, requestId }
+```
+
+- `authenticate` verifies the access token (HS256 pinned, `iss`/`aud`
+  checked), then re-reads the user, so deactivation and role changes apply on
+  the next request. Only `{ id, role }` from the database is put on `req.user`.
+- `requireRole` answers "may this role call this endpoint at all".
+  Ownership ("is this _your_ appointment") is always decided in the service
+  from server-side data, never from client input.
+- `validate` replaces `req.body`/`params`/`query` with the parsed values, so
+  controllers only ever see coerced, defaulted, stripped input.
+
+## Authentication
+
+```text
+login     → verify password (bcrypt; dummy hash for unknown emails, so timing is equal)
+          → lockout check (5 failures → 15 min)
+          → new refresh-token family: random 384-bit token, SHA-256 hash stored,
+            expires_at = now + JWT_REFRESH_EXPIRES_IN (absolute)
+          → body: { accessToken, user }   cookie: refresh_token (HttpOnly, Path=/api/v1/auth)
+
+refresh   → cookie → find by hash
+          → revoked? → reuse ⇒ revoke whole family → 401
+          → expired / user inactive → 401 (cookie cleared)
+          → transaction: compare-and-set revoke (count 0 ⇒ concurrent reuse ⇒ revoke family)
+                         + insert successor inheriting the family's expires_at
+logout    → cookie → revoke its family → clear cookie → 204 (always)
+```
+
+Details and trade-offs: [ADR 0003](adr/0003-refresh-token-cookie.md).
+
+## Booking, cancellation and the appointment state machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: patient books (slot AVAILABLE → BOOKED)
+    PENDING --> CONFIRMED: doctor · before start
+    PENDING --> CANCELLED: patient/doctor · before start (slot released)
+    CONFIRMED --> CANCELLED: patient/doctor · before start (slot released)
+    CONFIRMED --> COMPLETED: doctor · after start
+    CONFIRMED --> NO_SHOW: doctor · after start
+    PENDING --> EXPIRED: maintenance job · after start
+    CANCELLED --> [*]
+    COMPLETED --> [*]
+    NO_SHOW --> [*]
+    EXPIRED --> [*]
+```
+
+The table lives in one place (`TRANSITIONS` in
+`services/appointments.service.js`). "Start" is the slot's start instant in
+the clinic timezone, Africa/Cairo (`utils/clinic-time.js`, DST-aware through
+`Intl`). See [ADR 0002](adr/0002-appointment-lifecycle.md).
+
+**Booking** (`appointments.service.book`):
+
+1. The patient comes from `req.user`. The slot must be live (not deleted) and
+   belong to a _public_ doctor (active and verified). The slot must not have
+   started.
+2. Transaction: `UPDATE Availability SET status='BOOKED' WHERE id=? AND status='AVAILABLE' AND deleted_at IS NULL`.
+   Zero rows means someone else won → 409. Otherwise insert the `PENDING`
+   appointment.
+3. Backstop: the partial unique index (one non-cancelled appointment per
+   slot). A violation maps to the same 409.
+
+**Cancellation** (`updateStatus` → `CANCELLED`): in one transaction, a
+compare-and-set status update (`WHERE status = <current>`), then a guarded
+slot release that refuses if any other non-cancelled appointment references
+the slot.
+
+**Deactivation** (`admin.service.updateUser`): in one transaction, flip
+`is_active`, revoke all refresh tokens, cancel the account's upcoming active
+appointments and release their slots.
+
+## Transactions and concurrency
+
+| Operation               | Boundary                             | Race protection                                                |
+| ----------------------- | ------------------------------------ | -------------------------------------------------------------- |
+| Register                | user + profile row                   | email unique index → 409                                       |
+| Book                    | claim slot + insert appointment      | conditional UPDATE + partial unique index                      |
+| Status change / cancel  | status CAS + slot release            | `WHERE status = current` (count 0 → 409)                       |
+| Refresh rotation        | revoke + insert successor            | `WHERE revoked_at IS NULL` (count 0 → reuse)                   |
+| Create slot             | single insert                        | service probe + `Availability_no_overlap` exclusion constraint |
+| Delete slot             | single conditional update            | `WHERE status='AVAILABLE'` (loses to a booking)                |
+| Deactivate              | user + tokens + appointments + slots | conditional updates                                            |
+| Specialty create/rename | single write                         | `lower(name)` unique index → 409                               |
+
+The rule throughout: **check-then-act is only a friendly fast path; the
+guarantee is a conditional write or a database constraint.** Each of these
+races has an integration test that fires the competing requests
+concurrently.
+
+## Error handling
+
+`errors/AppError.js` defines `ValidationError` (400), `BadRequestError`
+(400), `UnauthorizedError` (401), `ForbiddenError` (403), `NotFoundError`
+(404), `ConflictError` (409) and `TooManyRequestsError` (429). Each carries a
+stable `code`.
+
+The central handler (`middlewares/error.middleware.js`):
+
+- serializes `code` as `status`, and adds `errors` (validation) and
+  `requestId`;
+- maps ZodError → 400, unique/FK/exclusion/CHECK violations → 409 with
+  generic messages, P2025 → 404, malformed JSON → 400, oversized body → 413;
+- turns anything else into a 500 with a generic message, logged with the full
+  error (the stack is returned only when `NODE_ENV=development`);
+- adds `Retry-After` for 429, and delegates to Express when headers were
+  already sent.
+
+The process-level handlers in `server.js` log unhandled rejections and
+uncaught exceptions as `fatal`, then shut down so the orchestrator restarts a
+clean process.
+
+## Logging and observability
+
+- Pino, JSON lines on stdout (`LOG_LEVEL`), with `service` and `env` on every
+  line.
+- One line per request: request id, method, path (no query string), status,
+  duration, client IP. Headers and bodies are **never** logged. Redaction
+  covers `authorization`, `cookie`, `set-cookie` and password/token fields as
+  defence in depth.
+- Request ids: a well-formed incoming `X-Request-Id` is reused (so an edge
+  proxy's id correlates), otherwise one is generated. It is returned in the
+  response header and in every error body.
+- Health: `GET /api/v1/health` (liveness, no dependencies) and
+  `GET /api/v1/health/ready` (runs `SELECT 1`; 503 when the DB is down).
+
+## Background work
+
+There is no job framework. `src/scripts/maintenance.js` runs two idempotent
+conditional statements: expire stale `PENDING` appointments, and purge
+refresh tokens past their expiry. An external scheduler runs it (host cron,
+or `docker compose run --rm maintenance`). See
+[ADR 0002](adr/0002-appointment-lifecycle.md).
+
+## Deployment
+
+```text
+          Internet
+             │ 443
+   ┌─────────▼─────────┐  VPS
+   │ Caddy / Nginx     │  TLS, X-Forwarded-For  (TRUST_PROXY=1)
+   └─────────┬─────────┘
+             │ 127.0.0.1:3000
+   ┌─────────▼─────────┐        ┌──────────────────┐
+   │ api (runtime img) │──pg───▶│ db (postgres 16) │◀── migrate (one-shot, per deploy)
+   └───────────────────┘        └────────┬─────────┘
+                                         │ named volume pgdata
+```
+
+One API replica, by design: the rate limiter is in-process
+([ADR 0005](adr/0005-rate-limiting.md)). Images, Compose files and the
+release flow are described in [ADR 0006](adr/0006-docker-deployment.md) and
+[ADR 0007](adr/0007-ci-cd.md).
+
+## Testing architecture
+
+- `node:test` + supertest, driving the in-process app against a **real
+  PostgreSQL** test database. Constraint, transaction and race behaviour is
+  exactly what is being tested, so the database is never mocked.
+- `tests/global-setup.js` creates the database (its name must end in `_test`)
+  and applies migrations once. Each file truncates all tables in `before`.
+- Files run serially (`--test-concurrency=1`) because they share one database.
+  Concurrency _within_ a test (`Promise.all` of competing requests) is how the
+  race tests work.
+- `tests/unit/` covers pure logic (clinic time and DST). `tests/http/` covers
+  CORS, the error contract, request ids, proxy-aware rate limiting and config
+  validation. Child processes are used where the config must differ.

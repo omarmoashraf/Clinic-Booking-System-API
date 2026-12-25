@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { setupTestDatabase, teardownTestDatabase, prisma } from '../helpers/db.js';
-import { TEST_PASSWORD, loginRequest, registerUser } from '../helpers/auth.js';
+import { loginRequest, registerUser } from '../helpers/auth.js';
 
 before(setupTestDatabase);
 after(teardownTestDatabase);

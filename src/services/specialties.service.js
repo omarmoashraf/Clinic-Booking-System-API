@@ -1,70 +1,62 @@
-import * as specialtyRepo from '../repositories/specialty.repository.js'
-import { NotFoundError, ConflictError } from '../errors/AppError.js'
-import * as doctorRepo from '../repositories/doctor.repository.js'
+import { ConflictError, NotFoundError } from '../errors/AppError.js';
+import { isUniqueViolation } from '../lib/db-errors.js';
+import * as doctorRepo from '../repositories/doctor.repository.js';
+import * as specialtyRepo from '../repositories/specialty.repository.js';
+import { toPublicSpecialty } from '../serializers/index.js';
+import { paginationMeta } from '../utils/pagination.js';
 
+const duplicateName = () => new ConflictError('Specialty with this name already exists');
 
-export const list = async ({page, limit, search}) =>{
-    const {specialties, total} = await specialtyRepo.findAll({
-        page,
-        limit,
-        search,
-    });
-
-    return{
-        specialties,
-        total,
-        meta:{
-            page,
-            limit,
-            total,
-            totalPages: Math.ceil(total/limit),
-        },
-    };
+// The pre-check gives the common case a clear message; the case-insensitive
+// unique index decides races between concurrent writes.
+const saveUnique = async (write) => {
+  try {
+    return toPublicSpecialty(await write());
+  } catch (error) {
+    if (isUniqueViolation(error)) throw duplicateName();
+    throw error;
+  }
 };
+
+const findOrThrow = async (id) => {
+  const specialty = await specialtyRepo.findById(id);
+  if (!specialty) {
+    throw new NotFoundError('Specialty');
+  }
+  return specialty;
+};
+
+export const list = async ({ page, limit, search }) => {
+  const { specialties, total } = await specialtyRepo.findAll({ page, limit, search });
+  return {
+    specialties: specialties.map(toPublicSpecialty),
+    meta: paginationMeta({ page, limit, total }),
+  };
+};
+
+export const getById = async (id) => toPublicSpecialty(await findOrThrow(id));
 
 export const create = async (name) => {
-    const existingSpecialty = await specialtyRepo.findByName(name);
-    if(existingSpecialty){
-        throw new ConflictError('Specialty with this name already exists');
-    }
-    return specialtyRepo.createSpecialty({name});
-};
-
-export const getById = async(id) =>{
-    const specialty = await specialtyRepo.findById(id);
-    if(!specialty){
-        throw new NotFoundError('Specialty');
-    }
-
-    return specialty ;
-}
-
-export const update = async(id,name) =>{
-    const specialty = await specialtyRepo.findById(id);
-    if(!specialty){
-        throw new NotFoundError('Specialty');
-    }
-
-    const existingSpecialty = await specialtyRepo.findByName(name);
-
-      if (existingSpecialty && existingSpecialty.id !== id) {
-    throw new ConflictError('Specialty with this name already exists' );
+  if (await specialtyRepo.findByName(name)) {
+    throw duplicateName();
   }
-
-
-    return specialtyRepo.updateSpecialty(id,{name});
+  return saveUnique(() => specialtyRepo.createSpecialty({ name }));
 };
 
-export const remove = async(id) =>{
-    const specialty = await specialtyRepo.findById(id);
-    if(!specialty){
-        throw new NotFoundError('Specialty');
-    }
+export const update = async (id, name) => {
+  await findOrThrow(id);
+  const existing = await specialtyRepo.findByName(name);
+  if (existing && existing.id !== id) {
+    throw duplicateName();
+  }
+  return saveUnique(() => specialtyRepo.updateSpecialty(id, { name }));
+};
 
-    const doctorCount = await doctorRepo.countBySpecialtyId(id);
-
-    if(doctorCount > 0){
-        throw new ConflictError('Specialty is still assigned to doctors');
-    }
-    return specialtyRepo.deleteSpecialty(id);
+/** Delete an unused specialty. The FK (RESTRICT) backs the doctor-count check. */
+export const remove = async (id) => {
+  await findOrThrow(id);
+  if ((await doctorRepo.countBySpecialtyId(id)) > 0) {
+    throw new ConflictError('Specialty is still assigned to doctors');
+  }
+  await specialtyRepo.deleteSpecialty(id);
 };

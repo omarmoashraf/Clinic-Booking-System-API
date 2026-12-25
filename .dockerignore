@@ -1,0 +1,23 @@
+# Keep the build context small and secrets out of images.
+.git
+.github
+node_modules
+src/generated
+coverage
+tests
+docs
+deploy
+*.md
+*.log
+.env
+.env.*
+!.env.example
+.agents
+.claude
+.neon
+.windsurf
+login.json
+skills-lock.json
+compose*.yaml
+Dockerfile
+.dockerignore

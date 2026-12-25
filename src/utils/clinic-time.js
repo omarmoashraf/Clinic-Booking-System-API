@@ -51,11 +51,15 @@ const zoneOffsetMinutes = (instant) => {
 /**
  * Convert clinic-local wall-clock components to the exact UTC instant that
  * has those wall-clock values in Africa/Cairo. Two-pass offset resolution
- * handles instants that fall inside a DST fold/gap.
+ * makes DST transitions deterministic (tests/unit/clinic-time.test.js):
+ *   - a time skipped by spring-forward (00:30 when clocks jump 00:00→01:00)
+ *     resolves to the instant one gap later (01:30 summer time);
+ *   - a time repeated by fall-back (23:30 when clocks go 24:00→23:00)
+ *     resolves to its second, standard-time occurrence.
  */
 export const clinicWallClockToInstant = ({ year, month, day, hour = 0, minute = 0 }) => {
   let guess = Date.UTC(year, month - 1, day, hour, minute);
-  let offset = zoneOffsetMinutes(new Date(guess));
+  const offset = zoneOffsetMinutes(new Date(guess));
   guess -= offset * 60000;
   const correctedOffset = zoneOffsetMinutes(new Date(guess));
   if (correctedOffset !== offset) {
@@ -64,38 +68,45 @@ export const clinicWallClockToInstant = ({ year, month, day, hour = 0, minute = 
   return new Date(guess);
 };
 
+// Both columns are stored canonically (UTC midnight / epoch-anchored), so
+// their UTC components are exactly the stored wall-clock values.
+const slotInstant = (date, time) =>
+  clinicWallClockToInstant({
+    year: date.getUTCFullYear(),
+    month: date.getUTCMonth() + 1,
+    day: date.getUTCDate(),
+    hour: time.getUTCHours(),
+    minute: time.getUTCMinutes(),
+  });
+
+/** The instant a slot (availability row: date + start_time) starts. */
+export const slotStartInstant = (slot) => slotInstant(slot.date, slot.start_time);
+
+/** The instant a slot (availability row: date + end_time) ends. */
+export const slotEndInstant = (slot) => slotInstant(slot.date, slot.end_time);
+
 /**
- * The instant a slot ends in the clinic timezone.
- * `slot` is an availability row (date + end_time in the stored conventions).
+ * The current clinic wall-clock moment in the stored conventions:
+ *   date → the clinic calendar day at UTC midnight (compare with DATE columns)
+ *   time → the clinic time of day anchored at the epoch (compare with TIME)
+ * Used to push "has this slot started?" into SQL for listings.
  */
-export const slotEndInstant = (slot) => {
-  // Both columns are stored canonically (UTC midnight / epoch-anchored),
-  // so slicing their ISO strings yields the exact stored wall-clock values.
-  const [year, month, day] = slot.date.toISOString().slice(0, 10).split('-').map(Number);
-  const [hour, minute] = slot.end_time.toISOString().slice(11, 16).split(':').map(Number);
-  return clinicWallClockToInstant({ year, month, day, hour, minute });
+export const clinicNow = (now = new Date()) => {
+  const parts = Object.fromEntries(
+    wallClockFormatter.formatToParts(now).map((part) => [part.type, part.value])
+  );
+  return {
+    date: new Date(Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day))),
+    time: new Date(
+      Date.UTC(1970, 0, 1, Number(parts.hour) % 24, Number(parts.minute), Number(parts.second))
+    ),
+  };
 };
 
 /**
- * The instant a slot starts in the clinic timezone.
- * `slot` is an availability row (date + start_time in the stored conventions).
- */
-export const slotStartInstant = (slot) => {
-  const [year, month, day] = slot.date.toISOString().slice(0, 10).split('-').map(Number);
-  const [hour, minute] = slot.start_time.toISOString().slice(11, 16).split(':').map(Number);
-  return clinicWallClockToInstant({ year, month, day, hour, minute });
-};
-
-/**
- * Whether a slot has already started in clinic time. Slots that have
- * started can no longer be created or booked.
+ * Whether a slot has started in clinic time. Before the start an appointment
+ * can be booked, confirmed and cancelled; from the start on it can only be
+ * resolved (COMPLETED / NO_SHOW by the doctor, EXPIRED by the maintenance job).
  */
 export const hasSlotStarted = (slot, now = new Date()) =>
   slotStartInstant(slot).getTime() <= now.getTime();
-
-/**
- * Whether an appointment's slot has fully elapsed in clinic time.
- * Used by the appointment state machine: past appointments are immutable
- * except for a doctor marking their own CONFIRMED appointment COMPLETED.
- */
-export const isSlotPast = (slot, now = new Date()) => slotEndInstant(slot).getTime() < now.getTime();

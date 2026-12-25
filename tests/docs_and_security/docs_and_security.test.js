@@ -30,11 +30,11 @@ describe('Docs and Security Hardening', () => {
 
   describe('Milestone 16 — Security Hardening', () => {
     it('includes Helmet security headers and CORS headers in HTTP responses', async () => {
-      const res = await request(app).get('/api/v1/health');
+      const res = await request(app).get('/api/v1/health').set('Origin', 'http://localhost:5173');
       assert.equal(res.status, 200);
 
-      // CORS header
-      assert.ok(res.headers['access-control-allow-origin']);
+      // CORS header for a configured origin (full CORS coverage: tests/http/cors.test.js)
+      assert.equal(res.headers['access-control-allow-origin'], 'http://localhost:5173');
 
       // Helmet security headers
       assert.equal(res.headers['x-content-type-options'], 'nosniff');

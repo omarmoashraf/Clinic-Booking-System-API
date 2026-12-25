@@ -3,8 +3,10 @@ import { after, before, describe, it } from 'node:test';
 import { setupTestDatabase, teardownTestDatabase, prisma } from '../helpers/db.js';
 import {
   createAuthenticatedUser,
+  extractRefreshToken,
   logoutRequest,
   refreshRequest,
+  refreshSetCookie,
   sha256,
 } from '../helpers/auth.js';
 
@@ -15,10 +17,12 @@ describe('POST /api/v1/auth/logout', () => {
   it('revokes the presented refresh token and returns 204 with an empty body', async () => {
     const user = await createAuthenticatedUser();
 
-    const response = await logoutRequest(user.accessToken, user.refreshToken);
+    const response = await logoutRequest(user.refreshToken);
 
     assert.equal(response.status, 204);
     assert.equal(response.text, '');
+    // The browser is told to drop the cookie.
+    assert.match(refreshSetCookie(response), /Expires=Thu, 01 Jan 1970/);
 
     const storedRow = await prisma.refreshToken.findUnique({
       where: { token_hash: sha256(user.refreshToken) },
@@ -35,10 +39,10 @@ describe('POST /api/v1/auth/logout', () => {
     const user = await createAuthenticatedUser();
     const rotation = await refreshRequest(user.refreshToken); // family now has 2 tokens
     assert.equal(rotation.status, 200);
-    const newestToken = rotation.body.data.refreshToken;
+    const newestToken = extractRefreshToken(rotation);
 
     // Log out presenting the newest member of the family.
-    const response = await logoutRequest(rotation.body.data.accessToken, newestToken);
+    const response = await logoutRequest(newestToken);
     assert.equal(response.status, 204);
 
     // Every family member must be revoked.
@@ -49,26 +53,38 @@ describe('POST /api/v1/auth/logout', () => {
     }
   });
 
-  it('rejects a refresh token that belongs to another user with 401', async () => {
+  it('works without an access token, so an expired session can still log out', async () => {
+    const user = await createAuthenticatedUser();
+
+    // No Authorization header at all: only the refresh cookie.
+    const response = await logoutRequest(user.refreshToken);
+
+    assert.equal(response.status, 204);
+    const row = await prisma.refreshToken.findUnique({
+      where: { token_hash: sha256(user.refreshToken) },
+    });
+    assert.ok(row.revoked_at);
+  });
+
+  it('is idempotent: no cookie, an unknown token, or a repeat logout all return 204', async () => {
+    const user = await createAuthenticatedUser();
+
+    assert.equal((await logoutRequest()).status, 204);
+    assert.equal((await logoutRequest('not-a-known-token')).status, 204);
+    assert.equal((await logoutRequest(user.refreshToken)).status, 204);
+    assert.equal((await logoutRequest(user.refreshToken)).status, 204);
+  });
+
+  it("only ends the presented session, never another user's", async () => {
     const userA = await createAuthenticatedUser();
     const userB = await createAuthenticatedUser();
 
-    const response = await logoutRequest(userA.accessToken, userB.refreshToken);
+    await logoutRequest(userA.refreshToken);
 
-    assert.equal(response.status, 401);
-    assert.equal(response.body.message, 'Invalid refresh token');
-
-    // User B's session must be untouched.
-    const bTokenRow = await prisma.refreshToken.findUnique({
+    const bRow = await prisma.refreshToken.findUnique({
       where: { token_hash: sha256(userB.refreshToken) },
     });
-    assert.equal(bTokenRow.revoked_at, null);
-
-    const stillWorks = await refreshRequest(userB.refreshToken);
-    assert.equal(stillWorks.status, 200);
-
-    // User A's own token was not collateral damage either.
-    const aStillWorks = await refreshRequest(userA.refreshToken);
-    assert.equal(aStillWorks.status, 200);
+    assert.equal(bRow.revoked_at, null);
+    assert.equal((await refreshRequest(userB.refreshToken)).status, 200);
   });
 });

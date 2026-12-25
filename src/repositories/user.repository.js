@@ -1,24 +1,8 @@
 import prisma from '../lib/prisma.js';
+import { toSkipTake } from '../utils/pagination.js';
 
-/**
- * Find a user by their unique email.
- * Used by login and registration uniqueness checks.
- */
-export const findUserByEmail = (email, client = prisma) => {
-  return client.user.findUnique({ where: { email } });
-};
-
-/**
- * Find a user by their primary key.
- * Used by the auth middleware to verify the account is still active.
- */
-export const findUserById = (id, client = prisma) => {
-  return client.user.findUnique({ where: { id } });
-};
-
-// Only account fields that are safe to expose to the account owner.
-// Sensitive auth state (password hash, lockout counters) never leaves
-// the repository for profile lookups.
+// Account fields safe to return to the account owner or an admin. Auth state
+// (password hash, lockout counters) never leaves the repository through it.
 const safeUserSelect = {
   id: true,
   email: true,
@@ -30,13 +14,22 @@ const safeUserSelect = {
   updated_at: true,
 };
 
-/**
- * Find a user together with their role-specific profile in one query:
- * the Doctor row (with its specialty id/name) and/or the Patient row.
- * Used by GET /users/me. Admins have neither relation (both come back null).
- */
-export const findByIdWithProfile = (id, client = prisma) => {
-  return client.user.findUnique({
+/** Full row, including the password hash: login and auth middleware only. */
+export const findUserByEmail = (email, client = prisma) =>
+  client.user.findUnique({ where: { email } });
+
+/** Full row: auth middleware and refresh only. */
+export const findUserById = (id, client = prisma) => client.user.findUnique({ where: { id } });
+
+export const findSafeUserById = (id, client = prisma) =>
+  client.user.findUnique({
+    where: { id },
+    select: { ...safeUserSelect, doctor: { select: { id: true, verified_at: true } } },
+  });
+
+/** The account with its Doctor (incl. specialty) or Patient profile. */
+export const findByIdWithProfile = (id, client = prisma) =>
+  client.user.findUnique({
     where: { id },
     select: {
       ...safeUserSelect,
@@ -44,121 +37,64 @@ export const findByIdWithProfile = (id, client = prisma) => {
         select: {
           id: true,
           bio: true,
+          verified_at: true,
           specialty: { select: { id: true, name: true } },
         },
       },
-      patient: {
-        select: {
-          id: true,
-          date_of_birth: true,
-        },
-      },
+      patient: { select: { id: true, date_of_birth: true } },
     },
   });
-};
 
-/**
- * Create a user account.
- * Used by registration.
- */
-export const createUser = (data, client = prisma) => {
-  return client.user.create({ data });
-};
+export const createUser = (data, client = prisma) => client.user.create({ data });
 
-/**
- * Update a user account.
- * Used by admin account management and profile updates.
- */
-export const updateUser = (id, data, client = prisma) => {
-  return client.user.update({ where: { id }, data });
-};
+export const updateUser = (id, data, client = prisma) =>
+  client.user.update({
+    where: { id },
+    data,
+    select: { ...safeUserSelect, doctor: { select: { id: true, verified_at: true } } },
+  });
 
-const buildUserFilter = ({ role, isActive }) => ({
-  ...(role ? { role } : {}),
-  ...(isActive !== undefined ? { is_active: isActive } : {}),
+const buildUserFilter = ({ role, isActive, isVerified }) => ({
+  ...(role && { role }),
+  ...(isActive !== undefined && { is_active: isActive }),
+  ...(isVerified !== undefined && {
+    doctor: { is: { verified_at: isVerified ? { not: null } : null } },
+  }),
 });
 
-/**
- * Paginated list of users with optional role and isActive filters.
- * Used by admin user management. Defaults and limit cap follow docs/API.md.
- */
-export const findUsers = ({ page = 1, limit = 10, role, isActive } = {}, client = prisma) => {
-  const take = Math.min(limit, 100);
-  const skip = (page - 1) * take;
-
-  return client.user.findMany({
-    where: buildUserFilter({ role, isActive }),
-    select: safeUserSelect,
-    skip,
-    take,
-    orderBy: { created_at: 'desc' },
-  });
+/** Admin listing, newest first. Pagination bounds come from the validator. */
+export const findUsers = async ({ page, limit, role, isActive, isVerified }, client = prisma) => {
+  const where = buildUserFilter({ role, isActive, isVerified });
+  const [users, total] = await Promise.all([
+    client.user.findMany({
+      where,
+      select: { ...safeUserSelect, doctor: { select: { id: true, verified_at: true } } },
+      ...toSkipTake({ page, limit }),
+      orderBy: [{ created_at: 'desc' }, { id: 'asc' }],
+    }),
+    client.user.count({ where }),
+  ]);
+  return { users, total };
 };
 
-/**
- * Count users matching the given filters, for pagination metadata.
- */
-export const countUsers = ({ role, isActive } = {}, client = prisma) => {
-  return client.user.count({
-    where: buildUserFilter({ role, isActive }),
-  });
-};
-
-export const deactivateUser = (id, client = prisma) => {
-  return client.user.update({
+/** Atomic increment, so concurrent failed logins cannot lose a count. */
+export const incrementFailedLoginCount = (id, client = prisma) =>
+  client.user.update({
     where: { id },
-    data: {
-      is_active: false,
-    },
+    data: { failed_login_count: { increment: 1 } },
+    select: { failed_login_count: true },
   });
-};
 
-/**
- * Record a failed login attempt count.
- * Used by the login lockout policy.
- */
-// export const setFailedLoginCount = (id, count, client = prisma) => {
-//   return client.user.update({
-//     where: { id },
-//     data: { failed_login_count: count },
-//   });
-// };
-
-
-
-export const incrementFailedLoginCount = (id, client = prisma) => {
-  return client.user.update({
-    where: { id },
-    data: {
-      failed_login_count: {
-        increment: 1,
-      },
-    },
-    select: {
-      failed_login_count: true,
-      locked_until: true,
-    },
-  });
-};
-
-
-/**
- * Lock an account until the given time and reset its attempt counter.
- * Used when the failed-attempt threshold is reached.
- */
-export const setLockout = (id, lockedUntil, client = prisma) => {
-  return client.user.update({
+/** Lock the account until `lockedUntil` and restart the attempt counter. */
+export const setLockout = (id, lockedUntil, client = prisma) =>
+  client.user.update({
     where: { id },
     data: { failed_login_count: 0, locked_until: lockedUntil },
   });
-};
 
-/**
- * Clear lockout state after a successful login.
- */
-export const resetFailedLogins = (id, client = prisma) => {
-  return client.user.update({
+/** Clear lockout state after a successful login. */
+export const resetFailedLogins = (id, client = prisma) =>
+  client.user.update({
     where: { id },
     data: { failed_login_count: 0, locked_until: null },
   });
-};

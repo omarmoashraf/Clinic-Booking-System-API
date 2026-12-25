@@ -1,358 +1,308 @@
-# Booking System API
+# Clinic Booking System API
 
-A REST API for appointment booking. Providers publish time slots, clients book and cancel them, and admins manage accounts and service categories.
+A REST API for clinic appointment booking. Doctors publish time slots, patients book and cancel them, and admins verify doctors and manage accounts and specialties.
 
-The API isn't tied to one medical field. Doctors belong to **specialties**, and admins create those as plain categories at runtime, so the same API works for a general practice, a dental office, a physiotherapy center, or any provider who books by time slot.
-
-Built with **Node.js, Express 5, PostgreSQL and Prisma 7**. It is covered by **189 tests** that run against a real PostgreSQL database, with no mocks, at **~98% line coverage**.
+Built with **Node.js 24, Express 5, PostgreSQL 16 and Prisma 7**. **268 tests** run against a real PostgreSQL database with no mocks, at **98.7% line coverage**. Runs with one command in Docker.
 
 ---
 
-## Table of Contents
+## Contents
 
 - [Features](#features)
-- [Tech Stack & Dependencies](#tech-stack--dependencies)
+- [Tech stack](#tech-stack)
 - [Architecture](#architecture)
-- [Getting Started](#getting-started)
-- [Environment Variables](#environment-variables)
-- [API Overview](#api-overview)
-- [Testing](#testing)
-- [Project Structure](#project-structure)
-- [Documentation](#documentation)
+- [Quick start (Docker)](#quick-start-docker)
+- [Local development without Docker](#local-development-without-docker)
+- [Configuration](#configuration)
+- [Database and migrations](#database-and-migrations)
+- [Testing, linting and formatting](#testing-linting-and-formatting)
+- [API overview](#api-overview)
+- [Health checks and maintenance job](#health-checks-and-maintenance-job)
+- [CI/CD](#cicd)
+- [Production deployment](#production-deployment)
+- [Troubleshooting](#troubleshooting)
+- [Documentation map](#documentation-map)
 
 ---
 
 ## Features
 
 **Authentication and sessions**
-- JWT access tokens (15 min) plus opaque refresh tokens (30 days). Refresh tokens are stored only as SHA-256 hashes.
-- Refresh tokens rotate on every use. Reusing a token that was already rotated revokes the whole token family (theft detection).
-- The account locks for 15 minutes after 5 failed logins. Every login failure returns the same `401`, so the API never reveals which emails are registered.
-- Per-IP rate limiting on `login`, `register` and `refresh`.
 
-**Authorization**
-- Three roles: `ADMIN`, `DOCTOR` (provider) and `PATIENT` (client).
-- Role checks run in middleware, and ownership checks run in the service layer. A user can never read or change another user's resources.
-- Deactivated accounts are rejected on every protected request, and all of their refresh tokens are revoked right away.
-- Deactivated doctors disappear from the public directory, and their slots can't be booked.
-- An admin can't deactivate their own account, so the system can't be left without an active admin by accident.
+- Short-lived JWT access tokens (15 min; HS256 pinned; `iss`/`aud` validated). The token carries only `sub` and `role`, and the role is re-read from the database on every request.
+- Opaque refresh tokens in an **HttpOnly cookie** (`Path=/api/v1/auth`, `SameSite=Strict`, `Secure` in production). They are stored only as SHA-256 hashes.
+- Refresh tokens rotate on every use, and reusing a rotated token revokes the whole session family (theft detection, race-safe). Sessions have an **absolute** lifetime (30 days from login).
+- 5 failed logins lock the account for 15 minutes, and every login failure returns the same `401`.
+- Per-IP rate limits on login, register and refresh, with `Retry-After`. The limits are correct behind a reverse proxy (`TRUST_PROXY`).
+
+**Authorization and accounts**
+
+- Roles `ADMIN`, `DOCTOR`, `PATIENT`. Role checks run in middleware; ownership checks run in services and use server-side data only.
+- Self-registered **doctors need admin verification** before they are listed or can publish availability.
+- Deactivating an account revokes its sessions and cancels its upcoming appointments, releasing their slots. An admin cannot deactivate themselves.
 
 **Scheduling and booking**
-- Doctors create their own availability slots. Overlapping slots are rejected, adjacent slots are allowed, and slots that have already started are refused.
-- A slot that has already started can't be booked.
-- Booking happens inside a database transaction that atomically claims the slot. Two simultaneous requests for the same slot give exactly one `201` and one `409`.
-- Appointments follow a state machine: `PENDING → CONFIRMED → COMPLETED`. `CANCELLED` can be reached from `PENDING` or `CONFIRMED`.
-- Cancelling releases the slot so it can be booked again, and the cancelled appointment stays in the history.
-- Past appointments can't be changed, judged by clinic time (`Africa/Cairo`, DST-aware). The one exception: a doctor can still mark a past confirmed appointment as completed.
 
-**Database integrity checks** (these hold even if application code is bypassed)
-- A partial unique index allows only one non-cancelled appointment per slot (`WHERE status <> 'CANCELLED'`).
-- A `CHECK (end_time > start_time)` constraint on availability.
+- Slots are interpreted in clinic time (Africa/Cairo, DST-aware). No overlapping slots per doctor; adjacent slots are fine. The public listing shows only slots that have not started.
+- Booking atomically claims the slot. Two simultaneous bookings produce exactly one `201` and one `409`.
+- Lifecycle: `PENDING → CONFIRMED → COMPLETED | NO_SHOW`. Either side can cancel before the slot starts, and unconfirmed appointments become `EXPIRED` once the slot starts.
+- Slots are soft-deleted, so cancelled appointment history is never lost.
 
-**Platform**
-- Zod validation for every request and for the environment config at startup.
-- One consistent JSON shape for success and error responses, handled by a central error handler.
-- Swagger UI at `/api/docs` and the OpenAPI 3.0 spec at `/api/docs.json`.
-- Helmet security headers, configurable CORS, and graceful shutdown on `SIGTERM`/`SIGINT`.
+**Integrity the database itself enforces**
 
----
+- One non-cancelled appointment per slot (partial unique index).
+- No overlapping live slots per doctor (exclusion constraint).
+- An appointment's doctor always matches its slot's doctor (composite FK).
+- `end_time > start_time` (CHECK), and specialty names unique ignoring case.
 
-## Tech Stack & Dependencies
+**Operations**
 
-| Layer | Technology |
-|---|---|
-| Runtime | Node.js **≥ 20.19** (developed and tested on **24.21**), ES Modules |
-| Framework | Express **5** |
-| Database | PostgreSQL **13+** (developed and tested on **18.6**) |
-| ORM | Prisma **7** with the `pg` driver adapter |
-| Validation | Zod **4** |
-| Auth | jsonwebtoken + bcrypt |
-| Testing | `node:test` (built-in runner) + Supertest |
+- Structured JSON logs (Pino) with request ids and redaction.
+- Liveness and readiness endpoints, and graceful shutdown.
+- One error envelope everywhere; Swagger UI at `/api/docs`.
+- A multi-stage Docker image (non-root), Compose for development and production, CI on every PR, and tag-based CD with health-checked rollback.
 
-### Runtime dependencies
+## Tech stack
 
-| Package | Version | Purpose |
-|---|---|---|
-| `express` | 5.2.1 | HTTP server and routing |
-| `@prisma/client` | 7.9.1 | Generated, type-safe database client |
-| `@prisma/adapter-pg` | 7.9.1 | Prisma driver adapter for `pg` |
-| `pg` | 8.23.0 | PostgreSQL driver |
-| `zod` | 4.4.3 | Request and environment validation |
-| `jsonwebtoken` | 9.0.3 | Signing and verifying access tokens |
-| `bcrypt` | 6.0.0 | Password hashing |
-| `helmet` | 8.3.0 | Security HTTP headers |
-| `cors` | 2.8.6 | Cross-origin policy |
-| `cookie-parser` | 1.4.7 | Cookie parsing |
-| `rate-limiter-flexible` | 11.2.0 | Per-IP rate limiting on auth routes |
-| `swagger-ui-express` | 5.0.1 | Interactive API docs |
-| `dotenv` | 17.4.2 | Loads `.env` |
-| `nodemon` | 3.1.14 | Auto-reload in development |
-
-### Dev dependencies
-
-| Package | Version | Purpose |
-|---|---|---|
-| `prisma` | 7.9.1 | Prisma CLI (migrations, client generation) |
-| `supertest` | 7.2.2 | HTTP assertions in integration tests |
-| `@types/node` | 26.2.0 | Node type definitions (editor support) |
-
----
+| Concern       | Choice                                                                     |
+| ------------- | -------------------------------------------------------------------------- |
+| Runtime       | Node.js 24 LTS (ESM)                                                       |
+| HTTP          | Express 5, helmet, cors, cookie-parser                                     |
+| Database      | PostgreSQL 16, Prisma 7 (`prisma-client` generator + `@prisma/adapter-pg`) |
+| Validation    | Zod 4 (requests and environment)                                           |
+| Auth          | jsonwebtoken, bcrypt                                                       |
+| Rate limiting | rate-limiter-flexible (in-memory)                                          |
+| Logging       | pino, pino-http                                                            |
+| Docs          | OpenAPI 3.0 + swagger-ui-express                                           |
+| Tests         | `node:test`, supertest                                                     |
+| Quality       | ESLint 10 (flat config), Prettier 3                                        |
 
 ## Architecture
 
-A layered Express application. Each layer talks only to the layer below it:
-
 ```text
-Request
-  → Middleware   (helmet, cors, logger, JSON parser)
-  → Route        (authenticate → requireRole → validate[Zod])
-  → Controller   (HTTP in/out only)
-  → Service      (business rules, ownership, state machine, transactions)
-  → Repository   (thin Prisma wrappers, optional transaction client)
-  → Prisma → PostgreSQL
-  ↳ errors bubble to the central error middleware → consistent JSON error
+routes → middleware (rate limit, authenticate, requireRole, validate)
+       → controllers (HTTP only) → services (rules, ownership, transactions)
+       → repositories (Prisma) → PostgreSQL
+serializers shape every response · lib/ holds prisma, logger, withTransaction, db-errors
 ```
 
-Data model: `User` (1–1) `Doctor` | `Patient`. `Specialty` (1–N) `Doctor`. `Doctor` (1–N) `Availability`. `Availability` (1–N) `Appointment`, with only one of them active. `User` (1–N) `RefreshToken`.
+Services never import Prisma or Express. Every rule that must hold under concurrency is a conditional write or a database constraint, not a check-then-act. Full description: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Decisions: [`docs/adr/`](docs/adr/).
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/DATABASE.md`](docs/DATABASE.md) for the full design.
+## Quick start (Docker)
 
----
-
-## Getting Started
-
-### Prerequisites
-
-- Node.js **20.19+** and npm
-- A running PostgreSQL server (13+)
-
-### 1. Clone and install
+Prerequisites: **Docker with Compose v2**. Nothing else is needed on the host.
 
 ```bash
 git clone https://github.com/omarmoashraf/Clinic-Booking-System-API.git
 cd Clinic-Booking-System-API
-npm install
+cp .env.example .env          # defaults work for local use
+docker compose up --build
 ```
 
-### 2. Create the database user and database
+This starts PostgreSQL (data in the `pgdata` volume), waits until it is healthy, runs the migrations once, then starts the API on **http://localhost:3000**:
 
-The test suite creates its own test database on first run, so the database role needs `CREATEDB`:
+- `GET http://localhost:3000/api/v1/health/ready` → `{"status":"success","data":{"status":"ok","database":"up"}}`
+- Swagger UI: http://localhost:3000/api/docs
+
+Create the first admin:
+
+```bash
+docker compose run --rm \
+  -e ADMIN_EMAIL=admin@example.com -e ADMIN_PASSWORD='change-me-123456' -e ADMIN_FULL_NAME='Clinic Admin' \
+  api node src/scripts/create-admin.js
+```
+
+Useful commands:
+
+| Task                                                | Command                                                         |
+| --------------------------------------------------- | --------------------------------------------------------------- |
+| Hot reload (source mounted, DB on `localhost:5434`) | `docker compose -f compose.yaml -f compose.dev.yaml up --build` |
+| Follow API logs                                     | `docker compose logs -f api`                                    |
+| Run the maintenance job                             | `docker compose run --rm maintenance`                           |
+| Open `psql`                                         | `docker compose exec db psql -U clinic -d clinic_booking`       |
+| Stop (keep data)                                    | `docker compose down`                                           |
+| Stop and **delete the database**                    | `docker compose down -v`                                        |
+
+## Local development without Docker
+
+Prerequisites: **Node.js ≥ 24** (`.nvmrc`) and **PostgreSQL ≥ 13** (for the trusted `btree_gist` extension).
+
+```bash
+npm ci                      # also runs `prisma generate`
+cp .env.example .env        # point DATABASE_URL at your PostgreSQL
+npm run db:migrate          # prisma migrate deploy
+npm run db:check            # optional: verify the connection
+npm run dev                 # node --watch src/server.js
+```
+
+The database role needs `CREATEDB` if you want the test suite to create its own `*_test` database:
 
 ```sql
--- run in psql as a superuser
-CREATE ROLE clinic_app WITH LOGIN PASSWORD 'Clinic@2026' CREATEDB;
-CREATE DATABASE clinic_booking OWNER clinic_app;
+CREATE ROLE clinic WITH LOGIN PASSWORD 'clinic_dev_password' CREATEDB;
+CREATE DATABASE clinic_booking OWNER clinic;
 ```
 
-### 3. Configure the environment
+npm scripts:
+
+| Script                                                       | Purpose                                                                 |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| `start` / `dev`                                              | run the API (`dev` restarts on file changes)                            |
+| `test` / `test:coverage`                                     | full test suite (needs PostgreSQL)                                      |
+| `lint` / `lint:fix`                                          | ESLint                                                                  |
+| `format` / `format:check`                                    | Prettier                                                                |
+| `check`                                                      | format check + lint + tests: what CI runs                               |
+| `db:migrate` / `db:migrate:dev` / `db:generate` / `db:check` | Prisma deploy / create migration / generate client / connectivity check |
+| `create-admin`                                               | bootstrap an admin from `ADMIN_*` env vars                              |
+| `maintenance`                                                | expire stale appointments, purge expired refresh tokens                 |
+| `export:docs`                                                | regenerate `docs/openapi.json`                                          |
+
+## Configuration
+
+All configuration comes from environment variables, validated at startup by `src/config/index.js`. An invalid value stops the process with a readable message. [`.env.example`](.env.example) documents every variable with its default.
+
+| Variable                                                                     | Required     | Default                                        | Notes                                                                                     |
+| ---------------------------------------------------------------------------- | ------------ | ---------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `DATABASE_URL`                                                               | **yes**      | —                                              | PostgreSQL URL; URL-encode special characters in the password                             |
+| `JWT_SECRET`                                                                 | **yes**      | —                                              | ≥ 32 characters                                                                           |
+| `NODE_ENV`                                                                   | no           | `development`                                  | `development` \| `test` \| `production`                                                   |
+| `PORT`                                                                       | no           | `3000`                                         |                                                                                           |
+| `LOG_LEVEL`                                                                  | no           | `info`                                         | Pino level, or `silent`                                                                   |
+| `CORS_ORIGINS`                                                               | no           | _(empty: same-origin only)_                    | comma-separated origins; `*` is rejected                                                  |
+| `TRUST_PROXY`                                                                | no           | `false`                                        | `false`, hop count, or address list; `true` is rejected. Set `1` behind one reverse proxy |
+| `JWT_ISSUER` / `JWT_AUDIENCE`                                                | no           | `clinic-booking-api` / `clinic-booking-client` |                                                                                           |
+| `JWT_ACCESS_EXPIRES_IN` / `JWT_REFRESH_EXPIRES_IN`                           | no           | `15m` / `30d`                                  | `<n>s\|m\|h\|d`; the refresh value is the absolute session lifetime                       |
+| `REFRESH_COOKIE_SECURE`                                                      | no           | `true` in production                           | must be `true` in production                                                              |
+| `REFRESH_COOKIE_SAMESITE`                                                    | no           | `strict`                                       | `none` (cross-site frontend) requires `Secure`                                            |
+| `API_DOCS_ENABLED`                                                           | no           | `true`                                         | serve `/api/docs`                                                                         |
+| `RATE_LIMIT_LOGIN_MAX` / `_REGISTER_MAX` / `_REFRESH_MAX`                    | no           | `10` / `5` / `20`                              | per IP per 15 min / 1 h / 15 min                                                          |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB`, `API_PORT`, `DB_PORT` | Compose only | see `.env.example`                             |                                                                                           |
+
+`.env` is git-ignored. `.env.test` is committed on purpose: it only holds throwaway values for the test database.
+
+## Database and migrations
+
+The schema is in `prisma/schema.prisma`, and changes only through migrations in `prisma/migrations/`. Constraints Prisma cannot express (exclusion, partial and expression indexes, CHECK) live as raw SQL in those migrations. See [`docs/DATABASE.md`](docs/DATABASE.md) for the model, every constraint and index, the deletion policy, and why each denormalized column is safe.
+
+- Apply: `npm run db:migrate` (Docker does it automatically in the one-shot `migrate` service).
+- Create a new migration after editing the schema: `npm run db:migrate:dev -- --name <change>`.
+- Never edit an applied migration. Keep migrations backward compatible (expand/contract), because rollback restarts the previous image without reverting the database.
+
+## Testing, linting and formatting
 
 ```bash
-cp .env.example .env
-# then set DATABASE_URL and a JWT_SECRET of 32+ characters
+npm test                 # 268 tests against PostgreSQL (DATABASE_URL from .env.test)
+npm run test:coverage    # same, with a coverage table
+npm run lint
+npm run format:check
+npm run check            # everything CI checks
 ```
 
-### 4. Apply migrations and generate the Prisma client
+- The suite uses the database in `.env.test` (`clinic_booking_test`). Point it elsewhere with `DATABASE_URL=... npm test`; an already-set variable wins over the file. `tests/global-setup.js` creates the database if needed, **refuses any name that does not end in `_test`**, and applies migrations once. Every test file starts from truncated tables.
+- Layout: `tests/unit/` (pure logic, e.g. Cairo DST), `tests/http/` (CORS, error contract, request ids, proxy-aware rate limits, config validation), and one folder per module for API and integration tests, including concurrency races.
+- Last verified run: 268 tests, 268 passed, 0 failed, 0 skipped. Coverage 98.7% lines, 94.7% branches.
 
-```bash
-npx prisma migrate deploy   # applies prisma/migrations to the database
-npx prisma generate         # generates the client into src/generated/prisma
-```
+## API overview
 
-> `src/generated/` is git-ignored, so run `npx prisma generate` after every fresh clone and every schema change.
+Base path `/api/v1`. Protected routes take `Authorization: Bearer <accessToken>`. Refresh and logout use the `refresh_token` cookie, so browsers must send credentials (`credentials: 'include'`) and the frontend origin must be listed in `CORS_ORIGINS`.
 
-### 5. Create the first admin account
+| Method                      | Endpoint                                                        | Access                                                           |
+| --------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `POST`                      | `/auth/register`                                                | Public (`PATIENT` or `DOCTOR`)                                   |
+| `POST`                      | `/auth/login` · `/auth/refresh` · `/auth/logout`                | Public (refresh/logout use the cookie)                           |
+| `GET`                       | `/users/me`                                                     | Authenticated                                                    |
+| `PATCH`                     | `/patients/me`                                                  | Patient                                                          |
+| `GET`                       | `/specialties` · `/specialties/:id`                             | Public                                                           |
+| `POST` · `PATCH` · `DELETE` | `/specialties` · `/specialties/:id`                             | Admin                                                            |
+| `GET`                       | `/doctors` · `/doctors/:id` · `/doctors/:doctorId/availability` | Public (active and verified doctors only)                        |
+| `PATCH`                     | `/doctors/me`                                                   | Doctor                                                           |
+| `POST` · `DELETE`           | `/doctors/me/availability` · `/doctors/me/availability/:id`     | Doctor (verified to create)                                      |
+| `POST`                      | `/appointments`                                                 | Patient                                                          |
+| `GET`                       | `/appointments/me` · `/appointments/:id`                        | Owner patient/doctor (admin may read any by id)                  |
+| `PATCH`                     | `/appointments/:id/status`                                      | Patient (cancel), Doctor (confirm / cancel / complete / no-show) |
+| `GET` · `PATCH`             | `/admin/users` · `/admin/users/:id`                             | Admin                                                            |
+| `POST`                      | `/admin/doctors/:id/verify`                                     | Admin                                                            |
+| `GET`                       | `/admin/appointments`                                           | Admin (read-only)                                                |
+| `GET`                       | `/health` · `/health/ready`                                     | Public                                                           |
 
-Admins can't sign up through the public API. Create one with the local bootstrap script, which refuses to run when `NODE_ENV=production`:
-
-```bash
-ADMIN_EMAIL=admin@example.com ADMIN_PASSWORD='a-strong-password' ADMIN_FULL_NAME='System Admin' npm run create-admin
-```
-
-### 6. Run the server
-
-```bash
-npm run dev        # development, auto-reloads with nodemon
-npm start          # plain node
-npm run test:db    # checks that the database connection works
-```
-
-The API listens on `http://localhost:3000`:
-
-| URL | Description |
-|---|---|
-| `http://localhost:3000/api/v1/health` | Health check |
-| `http://localhost:3000/api/docs` | Swagger UI |
-| `http://localhost:3000/api/docs.json` | OpenAPI 3.0 spec |
-
-### npm scripts
-
-| Script | What it does |
-|---|---|
-| `npm run dev` | Starts the server with nodemon |
-| `npm start` | Starts the server with node |
-| `npm test` | Runs the full integration test suite against the test database |
-| `npm run test:coverage` | Same suite with a line, branch and function coverage report |
-| `npm run test:db` | Checks that Prisma can reach `DATABASE_URL` |
-| `npm run create-admin` | Creates an `ADMIN` account from env variables |
-| `npm run export:docs` | Writes the OpenAPI spec to `docs/openapi.json` |
-
----
-
-## Environment Variables
-
-`.env.example`:
-
-```dotenv
-# Server Environment
-NODE_ENV=development
-PORT=3000
-
-# Database Configuration (PostgreSQL)
-DATABASE_URL="postgresql://clinic_app:Clinic%402026@localhost:5432/clinic_booking"
-
-# JWT Authentication
-# Must be at least 32 characters long
-JWT_SECRET="replace-with-a-secure-random-secret-key-min-32-chars"
-JWT_ACCESS_EXPIRES_IN="15m"
-JWT_REFRESH_EXPIRES_IN="30d"
-
-# CORS Configuration
-# Comma-separated list of allowed origins, or '*' for local testing
-CORS_ORIGIN="*"
-
-# Rate Limiting (per IP window)
-RATE_LIMIT_LOGIN_MAX="10"       # 10 requests per 15 minutes
-RATE_LIMIT_REGISTER_MAX="5"     # 5 requests per 1 hour
-RATE_LIMIT_REFRESH_MAX="20"     # 20 requests per 15 minutes
-```
-
-| Variable | Required | Default | Notes |
-|---|---|---|---|
-| `NODE_ENV` | no | `development` | `development` \| `test` \| `production` |
-| `PORT` | no | `3000` | 1–65535 |
-| `DATABASE_URL` | **yes** | — | PostgreSQL connection URL. URL-encode special characters (`@` → `%40`) |
-| `JWT_SECRET` | **yes** | — | At least 32 characters |
-| `JWT_ACCESS_EXPIRES_IN` | no | `15m` | Access token lifetime |
-| `JWT_REFRESH_EXPIRES_IN` | no | `30d` | Format `<n>s\|m\|h\|d` |
-| `CORS_ORIGIN` | no | `*` | Allowed frontend origin(s) |
-| `RATE_LIMIT_*_MAX` | no | `10` / `5` / `20` | Requests per window, per IP |
-
-All variables are validated with Zod at startup. If a value is invalid, the process prints the errors and exits.
-
-`.env.test` is committed on purpose. It points to a separate `clinic_booking_test` database and contains only throwaway local values.
-
----
-
-## API Overview
-
-Base path: `/api/v1`. Protected routes need `Authorization: Bearer <accessToken>`.
-
-| Method | Endpoint | Access |
-|---|---|---|
-| `POST` | `/auth/register` | Public (role `PATIENT` or `DOCTOR`) |
-| `POST` | `/auth/login` | Public |
-| `POST` | `/auth/refresh` | Public (refresh token in body) |
-| `POST` | `/auth/logout` | Authenticated |
-| `GET` | `/users/me` | Authenticated |
-| `PATCH` | `/patients/me` | Patient |
-| `GET` | `/specialties` · `/specialties/:id` | Public |
-| `POST` · `PATCH` · `DELETE` | `/specialties` · `/specialties/:id` | Admin |
-| `GET` | `/doctors` · `/doctors/:id` | Public (filter by specialty, paginated) |
-| `PATCH` | `/doctors/me` | Doctor |
-| `GET` | `/doctors/:doctorId/availability` | Public (`from` / `to` date filters) |
-| `POST` · `DELETE` | `/doctors/me/availability` · `/doctors/me/availability/:id` | Doctor |
-| `POST` | `/appointments` | Patient |
-| `GET` | `/appointments/me` | Patient, Doctor |
-| `GET` | `/appointments/:id` | Owner patient or doctor, Admin |
-| `PATCH` | `/appointments/:id/status` | Patient (cancel), Doctor (confirm / complete / cancel) |
-| `GET` · `PATCH` | `/admin/users` · `/admin/users/:id` | Admin |
-| `GET` | `/admin/appointments` | Admin (read-only) |
-
-**Response format**
+Responses:
 
 ```json
-{ "status": "success", "data": { ... } }
-{ "status": "conflict", "message": "Appointment slot is already booked" }
-{ "status": "validation_error", "message": "Request validation failed",
-  "errors": [{ "field": "email", "message": "must be a valid email" }] }
+{ "status": "success", "data": {}, "meta": { "page": 1, "limit": 10, "total": 0, "totalPages": 0 } }
+{ "status": "conflict", "message": "Appointment slot is already booked", "requestId": "…" }
 ```
 
-On errors, `status` names the error type: `validation_error`, `unauthorized`, `forbidden`, `not_found`, `conflict` or `error`. In production, unexpected `500` errors never expose their real message or a stack trace.
+On errors, `status` is a stable code: `validation_error`, `bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `payload_too_large`, `rate_limited`, `internal_error`. Full specification, breaking changes and frontend notes: [`docs/API.md`](docs/API.md). Machine-readable contract: [`docs/openapi.json`](docs/openapi.json) (also served at `/api/docs.json`).
 
-**Typical flow:** register → log in → (doctor) create availability slots → (patient) browse doctors and their free slots → book → doctor confirms → doctor completes. Either side can cancel before the slot starts.
+## Health checks and maintenance job
 
-The full request and response specification is in [`docs/API.md`](docs/API.md). You can try every endpoint live in Swagger UI.
+- `GET /api/v1/health`: liveness, no dependencies.
+- `GET /api/v1/health/ready`: readiness, runs `SELECT 1` and returns `503` if the database is down. The Docker healthcheck and the deploy script use it.
+- **Maintenance** (`npm run maintenance` or `docker compose run --rm maintenance`) marks started-but-unconfirmed appointments `EXPIRED` and deletes expired refresh tokens. It is idempotent; schedule it every 15 minutes. Example host crontab on the VPS:
 
----
+  ```cron
+  */15 * * * * cd /opt/clinic-booking && docker compose -f compose.prod.yaml run --rm maintenance >> /var/log/clinic-maintenance.log 2>&1
+  ```
 
-## Testing
+## CI/CD
 
-**189 tests in 50 suites, all passing (about 50 s).** They use Node's built-in test runner (`node:test` + `node:assert/strict`) and **Supertest**, and send real HTTP requests to the Express app backed by a real PostgreSQL test database. Nothing is mocked.
+- **CI** (`.github/workflows/ci.yml`, every PR and push to `main`):
+  1. `npm ci`, then format check and ESLint;
+  2. fail if the exported OpenAPI file is stale;
+  3. apply migrations to a PostgreSQL service container and fail if the schema drifted;
+  4. run the full test suite;
+  5. build both Docker images.
+- **CD** (`.github/workflows/deploy.yml`, on a `vX.Y.Z` tag or a manual run from `main`):
+  1. re-runs CI;
+  2. pushes `ghcr.io/<owner>/<repo>` and `…-migrate`, tagged `sha-<commit>` (plus the release tag);
+  3. after approval in the `production` environment, SSHes to the VPS and runs `deploy/deploy.sh`: pull → migrate → start → poll `/health/ready` → **roll back to the previous tag on failure**.
 
-| Coverage (`npm run test:coverage`) | Lines | Branches | Functions |
-|---|---:|---:|---:|
-| All source files | 97.9% | 92.4% | 94.7% |
+Details: [ADR 0007](docs/adr/0007-ci-cd.md).
 
-```bash
-npm test                                                     # full suite
-npm run test:coverage                                        # full suite + coverage report
-node --env-file=.env.test --test tests/auth/login.test.js     # one file
-node --env-file=.env.test --test --test-name-pattern="concurrent" "tests/**/*.test.js"
-```
+## Production deployment
 
-**Isolation:** `npm test` loads `.env.test`, which points to `clinic_booking_test`. The helper in `tests/helpers/db.js` creates that database if it's missing, runs `prisma migrate deploy`, and truncates every table before each suite. Your development data is never touched.
+One-time server setup (Linux VPS with Docker and Compose v2):
 
-### What is tested
+1. Create the deployment directory (e.g. `/opt/clinic-booking`) and a `.env` there containing at least:
 
-| Area | Tests | Highlights |
-|---|---:|---|
-| Appointments | 44 | Booking, ownership, no booking of past slots or of deactivated doctors' slots, every valid and invalid status transition, cancel-and-rebook, past-appointment rules in clinic time, **a concurrent double-booking race (exactly one succeeds)**, the partial unique index enforced even when services are bypassed |
-| Specialties | 28 | Public listing with pagination and case-insensitive search, admin CRUD, `409` on duplicate names, blocked deletion while doctors are assigned, concurrent duplicate creation |
-| Availability | 28 | Creating slots, no slots in the past, overlap rules (same doctor and same date only), `from`/`to` range filters, booked slots never exposed, deletion rules, `404` for a deactivated doctor, the DB `CHECK` constraint enforced even when services are bypassed |
-| Doctors | 23 | Public directory with pagination and specialty filters, deactivated doctors hidden and shown again after reactivation, self-service profile updates, unknown fields ignored, profile ownership |
-| Patients and `/users/me` | 19 | Profile updates, date-of-birth with no timezone drift, role-specific merged profile, sensitive fields never exposed |
-| Auth | 20 | Register (patient and doctor), login, the same generic `401` for every failure, refresh rotation, **reuse detection revoking the token family**, concurrent refresh race, expired and unknown tokens, logout revoking the session chain, 5-attempt lockout and its expiry |
-| Middleware | 13 | `authenticate` (missing, malformed, invalid and expired tokens, deactivated user), `requireRole`, and the error handler in production mode (hidden 500 details, Prisma error mapping) |
-| Admin | 8 | User listing and filters, updates, **deactivation revoking all refresh tokens**, no self-deactivation, admin-only access |
-| Docs and security | 6 | OpenAPI JSON and Swagger UI are served, Helmet and CORS headers are present, `429` from the login, register and refresh rate limiters |
+   ```dotenv
+   API_IMAGE=ghcr.io/<owner>/<repo>
+   MIGRATE_IMAGE=ghcr.io/<owner>/<repo>-migrate
+   POSTGRES_PASSWORD=<strong password>
+   JWT_SECRET=<48+ random bytes>
+   CORS_ORIGINS=https://app.example.com
+   TRUST_PROXY=1
+   LOG_LEVEL=info
+   ```
 
----
+2. If the images are private, `docker login ghcr.io` on the server with a token that has `read:packages`.
+3. Put a TLS reverse proxy (Caddy or Nginx) in front of `127.0.0.1:3000`.
+4. In GitHub, create the `production` environment with **required reviewers**, the secrets `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS` (output of `ssh-keyscan <host>`), and the variable `DEPLOY_PATH`.
+5. Release: `git tag v1.0.0 && git push origin v1.0.0`, then approve the deployment.
+6. First admin (once): `docker compose -f compose.prod.yaml run --rm -e ALLOW_ADMIN_BOOTSTRAP=true -e ADMIN_EMAIL=… -e ADMIN_PASSWORD=… -e ADMIN_FULL_NAME=… api node src/scripts/create-admin.js`
+7. Install the maintenance crontab shown above.
 
-## Project Structure
+Manual rollback: `./deploy.sh <previous sha-tag>` in the deployment directory. Run a single API replica: rate limits are in-process ([ADR 0005](docs/adr/0005-rate-limiting.md)).
 
-```text
-├── prisma/
-│   ├── schema.prisma        # Data model
-│   └── migrations/          # SQL migrations (incl. CHECK constraint & partial unique index)
-├── src/
-│   ├── app.js               # Express app + server bootstrap & graceful shutdown
-│   ├── config/              # Zod-validated environment config
-│   ├── routes/              # Route definitions (auth → role → validate → controller)
-│   ├── controllers/         # HTTP handlers
-│   ├── services/            # Business logic, ownership, state machine, transactions
-│   ├── repositories/        # Prisma data access
-│   ├── validators/          # Zod request schemas
-│   ├── middlewares/         # auth, role, validate, rate-limit, logging, error
-│   ├── errors/              # AppError hierarchy
-│   ├── utils/               # JWT, hashing, clinic-time (timezone) helpers
-│   ├── docs/openapi.js      # OpenAPI 3.0 spec served by Swagger UI
-│   ├── scripts/             # create-admin, export-docs
-│   └── lib/prisma.js        # Prisma client singleton
-├── tests/                   # Integration tests grouped by module + helpers
-├── docs/                    # PRD, API, architecture & database docs, OpenAPI JSON
-├── .env.example
-├── .env.test
-└── prisma.config.ts
-```
+## Troubleshooting
 
----
+| Symptom                                                                    | Cause / fix                                                                                                                                                                                                                                       |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Configuration validation failed` at startup                               | A variable is missing or invalid. The message names it; compare with `.env.example`.                                                                                                                                                              |
+| `npm ci` times out **inside** `docker compose build` but works on the host | Docker bridge-network problem on some hosts. Build once with host networking: add `network: host` under `build:` for `api`, `migrate` and `maintenance` in a local, git-ignored `compose.override.yaml`.                                          |
+| Browser login works but refresh returns 401                                | The cookie is not sent. Use `credentials: 'include'`, list the exact frontend origin in `CORS_ORIGINS`, and on plain HTTP outside localhost set `REFRESH_COOKIE_SECURE=false` (development only).                                                 |
+| Everyone gets `429` behind a proxy                                         | `TRUST_PROXY` does not match the proxy chain (usually it should be `1`).                                                                                                                                                                          |
+| Tests refuse to start: "database name must end in _test"                   | `DATABASE_URL` points at a non-test database. That is a deliberate safety guard.                                                                                                                                                                  |
+| Migration fails on an existing database with a constraint error            | Existing rows violate a new constraint (overlapping slots, mismatched doctor ids, specialty names differing only by case). Fix the rows; the failed migration rolled back. See [ADR 0001](docs/adr/0001-availability-history-and-consistency.md). |
+| `permission denied to create extension "btree_gist"`                       | Use PostgreSQL ≥ 13 and migrate as the database owner.                                                                                                                                                                                            |
+| Port 3000 or 5434 already in use                                           | Set `API_PORT` / `DB_PORT` in `.env`.                                                                                                                                                                                                             |
 
-## Documentation
+## Documentation map
 
-| Document | Contents |
-|---|---|
-| [`docs/PRD.md`](docs/PRD.md) | Product requirements: roles, user flows, business rules, operational decisions, out of scope |
-| [`docs/API.md`](docs/API.md) | Endpoint specification: request and response shapes, validation rules, authorization matrix, error codes |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layers, request lifecycle, how authentication, authorization and error handling are designed |
-| [`docs/DATABASE.md`](docs/DATABASE.md) | Tables, relations, constraints, indexes, ERD, design decisions |
-| [`docs/openapi.json`](docs/openapi.json) | OpenAPI 3.0 spec for Postman, client code generation or a frontend (regenerate with `npm run export:docs`) |
+| Document                                       | Contents                                                                   |
+| ---------------------------------------------- | -------------------------------------------------------------------------- |
+| [`docs/PRD.md`](docs/PRD.md)                   | product requirements and business rules                                    |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | layers, flows, state machine, transactions, logging, deployment            |
+| [`docs/DATABASE.md`](docs/DATABASE.md)         | schema, constraints, indexes, deletion policy, migrations                  |
+| [`docs/API.md`](docs/API.md)                   | endpoint reference, error contract, breaking changes, frontend integration |
+| [`docs/openapi.json`](docs/openapi.json)       | OpenAPI 3.0 contract                                                       |
+| [`docs/adr/`](docs/adr/)                       | architecture decision records                                              |

@@ -1,49 +1,45 @@
-import { verifyAccessToken } from "../utils/jwt.js";
-import { UnauthorizedError } from "../errors/AppError.js";
-import * as userRepo from '../repositories/user.repository.js'
+import { UnauthorizedError } from '../errors/AppError.js';
+import * as userRepo from '../repositories/user.repository.js';
+import { verifyAccessToken } from '../utils/jwt.js';
+
+const BEARER_PREFIX = 'Bearer ';
+
+const readBearerToken = (req) => {
+  const header = req.headers.authorization;
+  if (!header?.startsWith(BEARER_PREFIX)) {
+    throw new UnauthorizedError('Authentication required');
+  }
+  return header.slice(BEARER_PREFIX.length);
+};
+
+const verifyOrReject = (token) => {
+  try {
+    const payload = verifyAccessToken(token);
+    if (typeof payload?.sub !== 'string' || payload.sub.length === 0) {
+      throw new Error('missing subject');
+    }
+    return payload;
+  } catch {
+    // Expired, tampered, wrong issuer/audience/algorithm: all the same 401.
+    throw new UnauthorizedError('Invalid token');
+  }
+};
+
 /**
- * check Authorization headers
- * extract Bearer token
- * verify JWT 
- * validate payload.sub 
- * load user from db 
- * check if user is active
- * attach minimal user data to req.user
+ * Authenticate a request from its Bearer access token.
  *
+ * The role is read from the database rather than trusted from the token, so
+ * deactivation and role changes take effect on the very next request instead
+ * of when the token expires.
  */
-export const authenticate = async(req,res,next)=>{
-  try{
-    const header = req.headers.authorization;
-    if(!header || !header.startsWith('Bearer ')){
-      throw new UnauthorizedError('Authentication required');
-    }
+export const authenticate = async (req, res, next) => {
+  const payload = verifyOrReject(readBearerToken(req));
 
-    let payload;
-    try{
-
-      payload = verifyAccessToken(header.slice(7));
-      if(typeof payload !== 'object' || payload === null
-        || typeof payload.sub !== 'string' || payload.sub.length ===0
-      ){
-        throw new UnauthorizedError('Invalid token')
-      }
-    }
-    catch(error){
-      throw new UnauthorizedError('Invalid token');
-    }
-
-    const user = await userRepo.findUserById(payload.sub);
-    if(!user || !user.is_active){
-      throw new UnauthorizedError('Invalid token');
-    }
-
-    req.user = {
-      id: user.id,
-      role: user.role
-    }
-    next();
+  const user = await userRepo.findUserById(payload.sub);
+  if (!user || !user.is_active) {
+    throw new UnauthorizedError('Invalid token');
   }
-  catch(error){
-    next(error);
-  }
+
+  req.user = { id: user.id, role: user.role };
+  next();
 };

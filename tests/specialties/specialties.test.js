@@ -29,14 +29,25 @@ import {
 
 const BASE = '/api/v1/specialties';
 
-const listRequest = (query) => request(app).get(BASE).query(query ?? {});
+const listRequest = (query) =>
+  request(app)
+    .get(BASE)
+    .query(query ?? {});
 const getByIdRequest = (id) => request(app).get(`${BASE}/${id}`);
 const createRequest = (body, token) =>
-  request(app).post(BASE).send(body).auth(token ?? '', { type: 'bearer' });
+  request(app)
+    .post(BASE)
+    .send(body)
+    .auth(token ?? '', { type: 'bearer' });
 const updateRequest = (id, body, token) =>
-  request(app).patch(`${BASE}/${id}`).send(body).auth(token ?? '', { type: 'bearer' });
+  request(app)
+    .patch(`${BASE}/${id}`)
+    .send(body)
+    .auth(token ?? '', { type: 'bearer' });
 const deleteRequest = (id, token) =>
-  request(app).delete(`${BASE}/${id}`).auth(token ?? '', { type: 'bearer' });
+  request(app)
+    .delete(`${BASE}/${id}`)
+    .auth(token ?? '', { type: 'bearer' });
 
 /**
  * Unique lowercase LETTERS-only marker (hex digits would trip the POST
@@ -80,9 +91,7 @@ describe('GET /api/v1/specialties', () => {
     });
 
     // Default-limit set: 11 rows so default limit=10 must truncate page 1.
-    const limitNames = Array.from({ length: 11 }, (_, i) =>
-      String(i + 1).padStart(2, '0')
-    );
+    const limitNames = Array.from({ length: 11 }, (_, i) => String(i + 1).padStart(2, '0'));
     await prisma.specialty.createMany({
       data: limitNames.map((n) => ({ name: `${lim} LimitProbe Row ${n}` })),
     });
@@ -104,13 +113,15 @@ describe('GET /api/v1/specialties', () => {
     assert.equal(response.body.status, 'success');
     assert.ok(Array.isArray(response.body.data));
     assert.ok(response.body.meta);
-    assert.deepEqual(
-      Object.keys(response.body.meta).sort(),
-      ['limit', 'page', 'total', 'totalPages']
-    );
+    assert.deepEqual(Object.keys(response.body.meta).sort(), [
+      'limit',
+      'page',
+      'total',
+      'totalPages',
+    ]);
 
     const row = response.body.data[0];
-    assert.deepEqual(Object.keys(row).sort(), ['created_at', 'id', 'name']);
+    assert.deepEqual(Object.keys(row).sort(), ['createdAt', 'id', 'name']);
   });
 
   it('applies default pagination (page=1, limit=10)', async () => {
@@ -194,7 +205,7 @@ describe('GET /api/v1/specialties', () => {
 
     // The non-matching probe must not leak into results or totals.
     assert.ok(!JSON.stringify(filtered.body).includes('Dermatology'));
-    const unfiltered = await listRequest({ search: `${card}` , limit: 100 });
+    const unfiltered = await listRequest({ search: `${card}`, limit: 100 });
     assert.equal(unfiltered.body.meta.total, 3);
   });
 });
@@ -207,7 +218,7 @@ describe('GET /api/v1/specialties/:id', () => {
     assert.equal(response.status, 200);
     assert.equal(response.body.status, 'success');
     assert.deepEqual(Object.keys(response.body).sort(), ['data', 'status']);
-    assert.deepEqual(Object.keys(response.body.data).sort(), ['created_at', 'id', 'name']);
+    assert.deepEqual(Object.keys(response.body.data).sort(), ['createdAt', 'id', 'name']);
     assert.equal(response.body.data.id, specialty.id);
     assert.equal(response.body.data.name, specialty.name);
   });
@@ -254,6 +265,25 @@ describe('POST /api/v1/specialties', () => {
     assert.equal(count, 1);
   });
 
+  it('treats names case-insensitively: "Cardiology" blocks "cardiology"', async () => {
+    const name = `${uid()} Casing Probe`;
+    assert.equal((await createRequest({ name }, admin.accessToken)).status, 201);
+
+    const variant = await createRequest({ name: name.toUpperCase() }, admin.accessToken);
+    assert.equal(variant.status, 409);
+    assert.equal(variant.body.message, 'Specialty with this name already exists');
+  });
+
+  it('enforces case-insensitive uniqueness in the database itself', async () => {
+    const name = `${uid()} Db Casing`;
+    await prisma.specialty.create({ data: { name } });
+
+    await assert.rejects(
+      () => prisma.specialty.create({ data: { name: name.toLowerCase() } }),
+      (error) => error.code === 'P2002'
+    );
+  });
+
   it('rejects invalid bodies with 400', async () => {
     for (const badBody of [{ name: 'C' }, { name: 'Cardio123!' }, {}]) {
       const response = await createRequest(badBody, admin.accessToken);
@@ -290,11 +320,7 @@ describe('PATCH /api/v1/specialties/:id', () => {
     const specialty = await createSpecialty(`Patch Old ${uid()}`);
     const newName = `Patch New ${uid()}`;
 
-    const response = await updateRequest(
-      specialty.id,
-      { name: newName },
-      admin.accessToken
-    );
+    const response = await updateRequest(specialty.id, { name: newName }, admin.accessToken);
 
     assert.equal(response.status, 200);
     assert.equal(response.body.status, 'success');
@@ -305,28 +331,46 @@ describe('PATCH /api/v1/specialties/:id', () => {
     assert.equal(row.name, newName, 'rename must persist');
   });
 
-  it('allows updating a specialty to its current name (self-rename)', async () => {
-    const specialty = await createSpecialty(`SelfRename ${uid()}`);
+  it('applies the same name rules as create (no digits or symbols)', async () => {
+    const specialty = await createSpecialty(`Rules ${uid()}`);
 
     const response = await updateRequest(
       specialty.id,
-      { name: specialty.name },
+      { name: 'Cardio<script>' },
       admin.accessToken
     );
+
+    assert.equal(response.status, 400);
+    assert.equal(response.body.status, 'validation_error');
+  });
+
+  it('rejects renaming to another specialty name that differs only by case', async () => {
+    const first = await createSpecialty(`Case Target ${uid()}`);
+    const second = await createSpecialty(`Case Mover ${uid()}`);
+
+    const response = await updateRequest(
+      second.id,
+      { name: first.name.toLowerCase() },
+      admin.accessToken
+    );
+
+    assert.equal(response.status, 409);
+  });
+
+  it('allows updating a specialty to its current name (self-rename)', async () => {
+    const specialty = await createSpecialty(`SelfRename ${uid()}`);
+
+    const response = await updateRequest(specialty.id, { name: specialty.name }, admin.accessToken);
 
     assert.equal(response.status, 200, 'renaming to its own name must not conflict');
     assert.equal(response.body.data.name, specialty.name);
   });
 
-  it('rejects renaming to another specialty\'s existing name with 409', async () => {
+  it("rejects renaming to another specialty's existing name with 409", async () => {
     const first = await createSpecialty(`Conflict A ${uid()}`);
     const second = await createSpecialty(`Conflict B ${uid()}`);
 
-    const response = await updateRequest(
-      second.id,
-      { name: first.name },
-      admin.accessToken
-    );
+    const response = await updateRequest(second.id, { name: first.name }, admin.accessToken);
 
     assert.equal(response.status, 409);
     assert.equal(response.body.status, 'conflict');
@@ -362,9 +406,7 @@ describe('PATCH /api/v1/specialties/:id', () => {
 
   it('rejects anonymous requests with 401', async () => {
     const specialty = await createSpecialty(`PatchAnon ${uid()}`);
-    const response = await request(app)
-      .patch(`${BASE}/${specialty.id}`)
-      .send({ name: 'Whatever' });
+    const response = await request(app).patch(`${BASE}/${specialty.id}`).send({ name: 'Whatever' });
     assert.equal(response.status, 401);
   });
 

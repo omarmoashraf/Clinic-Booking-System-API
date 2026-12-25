@@ -17,22 +17,23 @@ import { after, before, describe, it } from 'node:test';
 import request from 'supertest';
 import app from '../../src/app.js';
 import { setupTestDatabase, teardownTestDatabase, prisma } from '../helpers/db.js';
-import {
-  TEST_PASSWORD,
-  createSpecialty,
-  createAdmin,
-  createAuthenticatedUser,
-  uniqueEmail,
-} from '../helpers/auth.js';
+import { createSpecialty, createAdmin, createAuthenticatedUser } from '../helpers/auth.js';
 
 const BASE = '/api/v1/doctors';
 
 const listRequest = (doctorId, query) =>
-  request(app).get(`${BASE}/${doctorId}/availability`).query(query ?? {});
+  request(app)
+    .get(`${BASE}/${doctorId}/availability`)
+    .query(query ?? {});
 const createRequest = (body, token) =>
-  request(app).post(`${BASE}/me/availability`).send(body).auth(token ?? '', { type: 'bearer' });
+  request(app)
+    .post(`${BASE}/me/availability`)
+    .send(body)
+    .auth(token ?? '', { type: 'bearer' });
 const deleteRequest = (id, token) =>
-  request(app).delete(`${BASE}/me/availability/${id}`).auth(token ?? '', { type: 'bearer' });
+  request(app)
+    .delete(`${BASE}/me/availability/${id}`)
+    .auth(token ?? '', { type: 'bearer' });
 
 /** Convenience: a logged-in DOCTOR account on the given specialty. */
 const createDoctorAccount = (specialtyId, fullName) =>
@@ -75,7 +76,12 @@ describe('POST /api/v1/doctors/me/availability', () => {
 
     assert.equal(response.status, 201);
     assert.equal(response.body.status, 'success');
-    assert.deepEqual(Object.keys(response.body.data).sort(), ['date', 'endTime', 'id', 'startTime']);
+    assert.deepEqual(Object.keys(response.body.data).sort(), [
+      'date',
+      'endTime',
+      'id',
+      'startTime',
+    ]);
     assert.equal(response.body.data.date, '2030-05-01');
     assert.equal(response.body.data.startTime, '09:30');
     assert.equal(response.body.data.endTime, '11:00');
@@ -83,15 +89,35 @@ describe('POST /api/v1/doctors/me/availability', () => {
 
     const row = await prisma.availability.findUnique({ where: { id: response.body.data.id } });
     assert.ok(row, 'slot must persist');
-    assert.equal(row.doctor_id, (await doctorRowFor(doctor.userId)).id, 'slot belongs to the authenticated doctor');
+    assert.equal(
+      row.doctor_id,
+      (await doctorRowFor(doctor.userId)).id,
+      'slot belongs to the authenticated doctor'
+    );
     assert.equal(row.status, 'AVAILABLE', 'new slots default to AVAILABLE');
-    assert.equal(row.date.toISOString(), '2030-05-01T00:00:00.000Z', 'calendar day must persist exactly');
-    assert.equal(row.start_time.toISOString(), '1970-01-01T09:30:00.000Z', 'wall-clock start must persist exactly');
-    assert.equal(row.end_time.toISOString(), '1970-01-01T11:00:00.000Z', 'wall-clock end must persist exactly');
+    assert.equal(
+      row.date.toISOString(),
+      '2030-05-01T00:00:00.000Z',
+      'calendar day must persist exactly'
+    );
+    assert.equal(
+      row.start_time.toISOString(),
+      '1970-01-01T09:30:00.000Z',
+      'wall-clock start must persist exactly'
+    );
+    assert.equal(
+      row.end_time.toISOString(),
+      '1970-01-01T11:00:00.000Z',
+      'wall-clock end must persist exactly'
+    );
   });
 
   it('rejects unauthenticated requests with 401', async () => {
-    const response = await createRequest({ date: '2030-05-01', startTime: '09:00', endTime: '10:00' });
+    const response = await createRequest({
+      date: '2030-05-01',
+      startTime: '09:00',
+      endTime: '10:00',
+    });
     assert.equal(response.status, 401);
     assert.equal(response.body.status, 'unauthorized');
   });
@@ -169,7 +195,11 @@ describe('POST /api/v1/doctors/me/availability', () => {
 
     assert.equal(response.status, 201);
     const row = await prisma.availability.findUnique({ where: { id: response.body.data.id } });
-    assert.equal(row.doctor_id, (await doctorRowFor(drA.userId)).id, 'slot must belong to the caller');
+    assert.equal(
+      row.doctor_id,
+      (await doctorRowFor(drA.userId)).id,
+      'slot must belong to the caller'
+    );
     assert.notEqual(row.doctor_id, rowB.id);
   });
 });
@@ -214,7 +244,6 @@ describe('overlap prevention (POST /doctors/me/availability)', () => {
     const drA = await createDoctorAccount(spec.id, 'Dr. Same A');
     const drB = await createDoctorAccount(spec.id, 'Dr. Same B');
     const rowA = await doctorRowFor(drA.userId);
-    const rowB = await doctorRowFor(drB.userId);
 
     await seedSlot(rowA.id, '2030-07-02', '14:00', '15:00');
 
@@ -369,8 +398,64 @@ describe('DELETE /api/v1/doctors/me/availability/:id', () => {
     assert.equal(response.status, 204);
     assert.equal(response.text, '');
 
+    // Slots are soft-deleted: the row stays (history), but it is no longer live.
     const row = await prisma.availability.findUnique({ where: { id: slotId } });
-    assert.equal(row, null, 'slot must be removed from the database');
+    assert.ok(row.deleted_at, 'slot must be marked deleted');
+
+    const again = await deleteRequest(slotId, doctor.accessToken);
+    assert.equal(again.status, 404, 'a deleted slot no longer exists for the API');
+  });
+
+  it('deletes a slot whose only appointments were cancelled, keeping that history', async () => {
+    const doctor = await createDoctorAccount(spec.id, 'Dr. Delete History');
+    const patient = await createAuthenticatedUser({ fullName: 'Pat History' });
+    const created = await createRequest(
+      { date: '2030-09-02', startTime: '08:00', endTime: '09:00' },
+      doctor.accessToken
+    );
+    const slotId = created.body.data.id;
+
+    const booking = await request(app)
+      .post('/api/v1/appointments')
+      .send({ availabilityId: slotId })
+      .auth(patient.accessToken, { type: 'bearer' });
+    assert.equal(booking.status, 201);
+    const cancel = await request(app)
+      .patch(`/api/v1/appointments/${booking.body.data.id}/status`)
+      .send({ status: 'CANCELLED' })
+      .auth(patient.accessToken, { type: 'bearer' });
+    assert.equal(cancel.status, 200);
+
+    // Previously a 409 "still referenced" error: the FK kept the hard delete
+    // from removing appointment history.
+    const response = await deleteRequest(slotId, doctor.accessToken);
+    assert.equal(response.status, 204);
+
+    const appointment = await prisma.appointment.findUnique({
+      where: { id: booking.body.data.id },
+    });
+    assert.equal(appointment.status, 'CANCELLED', 'history is preserved');
+    assert.equal(appointment.availability_id, slotId);
+
+    const doctorRow = await doctorRowFor(doctor.userId);
+    const listing = await request(app).get(`/api/v1/doctors/${doctorRow.id}/availability`);
+    assert.ok(!listing.body.data.some((slot) => slot.id === slotId), 'deleted slot is hidden');
+
+    const rebook = await request(app)
+      .post('/api/v1/appointments')
+      .send({ availabilityId: slotId })
+      .auth(patient.accessToken, { type: 'bearer' });
+    assert.equal(rebook.status, 404, 'a deleted slot cannot be booked');
+  });
+
+  it('lets a doctor recreate a slot in the window of a deleted one', async () => {
+    const doctor = await createDoctorAccount(spec.id, 'Dr. Recreate');
+    const body = { date: '2030-09-03', startTime: '08:00', endTime: '09:00' };
+    const first = await createRequest(body, doctor.accessToken);
+    assert.equal((await deleteRequest(first.body.data.id, doctor.accessToken)).status, 204);
+
+    const second = await createRequest(body, doctor.accessToken);
+    assert.equal(second.status, 201, 'deleted slots do not count as overlapping');
   });
 
   it("returns 403 and keeps the slot when deleting another doctor's slot", async () => {
@@ -516,7 +601,10 @@ describe('past slots (Africa/Cairo clinic time)', () => {
 
     assert.equal(response.status, 400);
     assert.equal(response.body.status, 'validation_error');
-    assert.ok(response.body.errors.some((e) => e.field === 'date'), 'the error points at the date field');
+    assert.ok(
+      response.body.errors.some((e) => e.field === 'date'),
+      'the error points at the date field'
+    );
     assert.equal(await prisma.availability.count({ where: { doctor_id: doctorId } }), 0);
   });
 
@@ -546,5 +634,96 @@ describe('deactivated doctors (public availability)', () => {
 
     const response = await listRequest(doctorId);
     assert.equal(response.status, 404);
+  });
+});
+
+describe('past and started slots are hidden from the public listing', () => {
+  const cairoDate = (offsetDays) => {
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date());
+    const date = new Date(`${today}T00:00:00.000Z`);
+    date.setUTCDate(date.getUTCDate() + offsetDays);
+    return date.toISOString().slice(0, 10);
+  };
+
+  it('lists only slots that have not started in clinic time', async () => {
+    const doctor = await createDoctorAccount(spec.id, 'Dr. PastListing');
+    const doctorId = (await doctorRowFor(doctor.userId)).id;
+    await seedSlot(doctorId, cairoDate(-2), '09:00', '10:00');
+    // Started today (00:00 is always <= now in Cairo).
+    await seedSlot(doctorId, cairoDate(0), '00:00', '00:01');
+    const upcoming = await seedSlot(doctorId, cairoDate(2), '09:00', '10:00');
+
+    const response = await listRequest(doctorId);
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(
+      response.body.data.map((slot) => slot.id),
+      [upcoming.id]
+    );
+  });
+
+  it('keeps hiding past slots even when `from` reaches into the past', async () => {
+    const doctor = await createDoctorAccount(spec.id, 'Dr. PastFrom');
+    const doctorId = (await doctorRowFor(doctor.userId)).id;
+    await seedSlot(doctorId, cairoDate(-2), '09:00', '10:00');
+
+    const response = await listRequest(doctorId, { from: cairoDate(-5) });
+
+    assert.deepEqual(response.body.data, []);
+  });
+});
+
+describe('database overlap constraint (Availability_no_overlap)', () => {
+  it('rejects overlapping live slots even when the service is bypassed', async () => {
+    const doctor = await createDoctorAccount(spec.id, 'Dr. DbOverlap');
+    const doctorId = (await doctorRowFor(doctor.userId)).id;
+    await seedSlot(doctorId, '2031-03-01', '09:00', '10:00');
+
+    await assert.rejects(() => seedSlot(doctorId, '2031-03-01', '09:30', '10:30'));
+    // Adjacent is fine: half-open ranges.
+    await seedSlot(doctorId, '2031-03-01', '10:00', '11:00');
+  });
+
+  it('ignores soft-deleted slots', async () => {
+    const doctor = await createDoctorAccount(spec.id, 'Dr. DbOverlapDeleted');
+    const doctorId = (await doctorRowFor(doctor.userId)).id;
+    const removed = await seedSlot(doctorId, '2031-03-02', '09:00', '10:00');
+    await prisma.availability.update({
+      where: { id: removed.id },
+      data: { deleted_at: new Date() },
+    });
+
+    await seedSlot(doctorId, '2031-03-02', '09:00', '10:00');
+  });
+
+  it('turns two concurrent overlapping creates into one 201 and one 409', async () => {
+    const doctor = await createDoctorAccount(spec.id, 'Dr. RaceOverlap');
+    const body = { date: '2031-03-03', startTime: '09:00', endTime: '10:00' };
+
+    const responses = await Promise.all([
+      createRequest(body, doctor.accessToken),
+      createRequest({ ...body, startTime: '09:30', endTime: '10:30' }, doctor.accessToken),
+    ]);
+
+    assert.deepEqual(responses.map((r) => r.status).sort(), [201, 409]);
+    const doctorId = (await doctorRowFor(doctor.userId)).id;
+    assert.equal(await prisma.availability.count({ where: { doctor_id: doctorId } }), 1);
+  });
+});
+
+describe('updated_at', () => {
+  it('changes when a slot is updated', async () => {
+    const doctor = await createDoctorAccount(spec.id, 'Dr. UpdatedAt');
+    const doctorId = (await doctorRowFor(doctor.userId)).id;
+    const slot = await seedSlot(doctorId, '2031-04-01', '09:00', '10:00');
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const updated = await prisma.availability.update({
+      where: { id: slot.id },
+      data: { status: 'BOOKED' },
+    });
+
+    assert.ok(updated.updated_at > slot.updated_at);
+    assert.equal(updated.created_at.getTime(), slot.created_at.getTime());
   });
 });

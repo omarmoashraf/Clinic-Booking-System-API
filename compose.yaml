@@ -1,0 +1,81 @@
+# Local stack: PostgreSQL + one-shot migrations + API.
+#
+#   cp .env.example .env
+#   docker compose up --build
+#
+# API on http://localhost:${API_PORT:-3000}. Hot reload: add
+# `-f compose.yaml -f compose.dev.yaml`. Production (VPS): compose.prod.yaml.
+name: clinic-booking
+
+x-database-url: &database-url postgresql://${POSTGRES_USER:-clinic}:${POSTGRES_PASSWORD:-clinic_dev_password}@db:5432/${POSTGRES_DB:-clinic_booking}
+
+services:
+  db:
+    image: postgres:16.16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-clinic}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-clinic_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-clinic_booking}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  # Applies pending migrations once per `up`, before the API starts. Prisma
+  # also holds a PostgreSQL advisory lock while migrating, so concurrent runs
+  # cannot interleave.
+  migrate:
+    build:
+      context: .
+      target: migrate
+    environment:
+      DATABASE_URL: *database-url
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: 'no'
+
+  api:
+    build:
+      context: .
+      target: runtime
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: *database-url
+      PORT: 3000
+    ports:
+      - '${API_PORT:-3000}:3000'
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    init: true
+    restart: unless-stopped
+
+  # On-demand tasks that share the API image:
+  #   docker compose run --rm maintenance
+  maintenance:
+    build:
+      context: .
+      target: runtime
+    profiles: ['tools']
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: *database-url
+    command: ['node', 'src/scripts/maintenance.js']
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

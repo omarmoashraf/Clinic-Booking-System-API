@@ -17,22 +17,20 @@ import { after, before, describe, it } from 'node:test';
 import request from 'supertest';
 import app from '../../src/app.js';
 import { setupTestDatabase, teardownTestDatabase, prisma } from '../helpers/db.js';
-import {
-  TEST_PASSWORD,
-  createSpecialty,
-  createAdmin,
-  createAuthenticatedUser,
-  registerRequest,
-  uniqueEmail,
-} from '../helpers/auth.js';
+import { createSpecialty, createAdmin, createAuthenticatedUser } from '../helpers/auth.js';
 
 const BASE = '/api/v1';
 
 const updateMeRequest = (body, token) =>
-  request(app).patch(`${BASE}/patients/me`).send(body).auth(token ?? '', { type: 'bearer' });
+  request(app)
+    .patch(`${BASE}/patients/me`)
+    .send(body)
+    .auth(token ?? '', { type: 'bearer' });
 
 const getMeRequest = (token) =>
-  request(app).get(`${BASE}/users/me`).auth(token ?? '', { type: 'bearer' });
+  request(app)
+    .get(`${BASE}/users/me`)
+    .auth(token ?? '', { type: 'bearer' });
 
 /** Register a PATIENT through the API (creates User + Patient) and log them in. */
 const createPatientAccount = (overrides = {}) =>
@@ -75,8 +73,11 @@ describe('PATCH /api/v1/patients/me', () => {
     assert.equal(userRow.phone, '+201000000001', 'phone lives on User and must persist');
 
     const patientRow = await patientRowFor(patient.userId);
-    assert.equal(patientRow.date_of_birth.toISOString(), `${dob}T00:00:00.000Z`,
-      'dateOfBirth must persist as the exact calendar date');
+    assert.equal(
+      patientRow.date_of_birth.toISOString(),
+      `${dob}T00:00:00.000Z`,
+      'dateOfBirth must persist as the exact calendar date'
+    );
 
     const refreshed = await getMeRequest(patient.accessToken);
     assert.equal(refreshed.status, 200);
@@ -207,7 +208,7 @@ describe('PATCH /api/v1/patients/me', () => {
 });
 
 describe('patient profile ownership', () => {
-  it('a patient updating /me never touches another patient\'s profile', async () => {
+  it("a patient updating /me never touches another patient's profile", async () => {
     const owner = await createPatientAccount({ fullName: 'Owner Before' });
     const bystander = await createPatientAccount({ fullName: 'Bystander' });
     const ownerDob = '1992-03-03';
@@ -327,6 +328,7 @@ describe('GET /api/v1/users/me', () => {
       id: doctorRow.id,
       specialty: { id: spec.id, name: spec.name },
       bio: 'Profile probe bio',
+      isVerified: true,
     });
   });
 

@@ -18,20 +18,24 @@ import { after, before, describe, it } from 'node:test';
 import request from 'supertest';
 import app from '../../src/app.js';
 import { setupTestDatabase, teardownTestDatabase, prisma } from '../helpers/db.js';
-import {
-  createSpecialty,
-  createAdmin,
-  createAuthenticatedUser,
-} from '../helpers/auth.js';
+import { createSpecialty, createAdmin, createAuthenticatedUser } from '../helpers/auth.js';
 
 const BASE = '/api/v1/appointments';
 
 const bookRequest = (body, token) =>
-  request(app).post(BASE).send(body).auth(token ?? '', { type: 'bearer' });
+  request(app)
+    .post(BASE)
+    .send(body)
+    .auth(token ?? '', { type: 'bearer' });
 const listMineRequest = (query, token) =>
-  request(app).get(`${BASE}/me`).query(query ?? {}).auth(token ?? '', { type: 'bearer' });
+  request(app)
+    .get(`${BASE}/me`)
+    .query(query ?? {})
+    .auth(token ?? '', { type: 'bearer' });
 const getAppointmentRequest = (id, token) =>
-  request(app).get(`${BASE}/${id}`).auth(token ?? '', { type: 'bearer' });
+  request(app)
+    .get(`${BASE}/${id}`)
+    .auth(token ?? '', { type: 'bearer' });
 const statusRequest = (id, status, token) =>
   request(app)
     .patch(`${BASE}/${id}/status`)
@@ -40,8 +44,7 @@ const statusRequest = (id, status, token) =>
 
 const createDoctorAccount = (specialtyId, fullName) =>
   createAuthenticatedUser({ role: 'DOCTOR', specialtyId, fullName });
-const createPatientAccount = (fullName) =>
-  createAuthenticatedUser({ role: 'PATIENT', fullName });
+const createPatientAccount = (fullName) => createAuthenticatedUser({ role: 'PATIENT', fullName });
 
 const doctorRowFor = (userId) => prisma.doctor.findUnique({ where: { user_id: userId } });
 const patientRowFor = (userId) => prisma.patient.findUnique({ where: { user_id: userId } });
@@ -190,10 +193,7 @@ describe('POST /api/v1/appointments', () => {
 
   it('rejects DOCTOR and ADMIN roles with 403', async () => {
     const doctor = await createDoctorAccount(spec.id, 'Dr. Cannot Book');
-    const doctorAttempt = await bookRequest(
-      { availabilityId: randomUUID() },
-      doctor.accessToken
-    );
+    const doctorAttempt = await bookRequest({ availabilityId: randomUUID() }, doctor.accessToken);
     assert.equal(doctorAttempt.status, 403);
     assert.equal(doctorAttempt.body.status, 'forbidden');
 
@@ -319,14 +319,14 @@ describe('GET /api/v1/appointments/me', () => {
 
     // Two appointments for the probed patient (different doctors), two for
     // another patient, one cancelled one for pagination/filtering checks.
-    const a1 = await seedBookedAppointment({
+    await seedBookedAppointment({
       doctorId: drXId,
       patientId: patMineId,
       date: FUTURE_DATE,
       startTime: '08:00',
       endTime: '09:00',
     });
-    const a2 = await seedBookedAppointment({
+    await seedBookedAppointment({
       doctorId: drYId,
       patientId: patMineId,
       date: FUTURE_DATE,
@@ -482,7 +482,7 @@ describe('GET /api/v1/appointments/:id', () => {
     assert.equal(response.body.data.id, appointmentId);
   });
 
-  it("returns 403 to another patient and never leaks the appointment", async () => {
+  it('returns 403 to another patient and never leaks the appointment', async () => {
     const stranger = await createPatientAccount('Pat Snoop');
     const response = await getAppointmentRequest(appointmentId, stranger.accessToken);
     assert.equal(response.status, 403);
@@ -541,7 +541,7 @@ describe('PATCH /api/v1/appointments/:id/status — valid transitions', () => {
     assert.equal(slotRow.status, 'BOOKED');
   });
 
-  it('COMPLETES a CONFIRMED appointment by the owning doctor', async () => {
+  it('refuses to COMPLETE a CONFIRMED appointment before its slot starts', async () => {
     const doctor = await createDoctorAccount(spec.id, 'Dr. Complete');
     const patient = await createPatientAccount('Pat Complete');
     const doctorId = (await doctorRowFor(doctor.userId)).id;
@@ -555,12 +555,14 @@ describe('PATCH /api/v1/appointments/:id/status — valid transitions', () => {
       status: 'CONFIRMED',
     });
 
+    // Completion is only possible once the slot has started (see the past
+    // appointments block for the successful path).
     const response = await statusRequest(appointment.id, 'COMPLETED', doctor.accessToken);
-    assert.equal(response.status, 200);
-    assert.equal(response.body.data.status, 'COMPLETED');
+    assert.equal(response.status, 409);
+    assert.match(response.body.message, /once its slot has started/);
 
     const row = await prisma.appointment.findUnique({ where: { id: appointment.id } });
-    assert.equal(row.status, 'COMPLETED');
+    assert.equal(row.status, 'CONFIRMED');
   });
 
   it('lets the owning DOCTOR cancel: appointment CANCELLED + slot released atomically', async () => {
@@ -635,10 +637,7 @@ describe('PATCH /api/v1/appointments/:id/status — valid transitions', () => {
     assert.equal(history.status, 'CANCELLED', 'cancelled appointment must not be deleted');
 
     // The released slot can be booked again — by the same or another patient.
-    const second = await bookRequest(
-      { availabilityId: slot.id },
-      patSecond.accessToken
-    );
+    const second = await bookRequest({ availabilityId: slot.id }, patSecond.accessToken);
     assert.equal(second.status, 201);
     assert.notEqual(second.body.data.id, first.body.data.id);
 
@@ -681,23 +680,43 @@ describe('PATCH /api/v1/appointments/:id/status — invalid transitions', () => 
   };
 
   it('rejects COMPLETED → CANCELLED with 409', async () => {
-    await expectInvalidTransition({ fromStatus: 'COMPLETED', toStatus: 'CANCELLED', actor: 'DOCTOR' });
+    await expectInvalidTransition({
+      fromStatus: 'COMPLETED',
+      toStatus: 'CANCELLED',
+      actor: 'DOCTOR',
+    });
   });
 
   it('rejects COMPLETED → CONFIRMED with 409', async () => {
-    await expectInvalidTransition({ fromStatus: 'COMPLETED', toStatus: 'CONFIRMED', actor: 'DOCTOR' });
+    await expectInvalidTransition({
+      fromStatus: 'COMPLETED',
+      toStatus: 'CONFIRMED',
+      actor: 'DOCTOR',
+    });
   });
 
   it('rejects CANCELLED → CONFIRMED with 409', async () => {
-    await expectInvalidTransition({ fromStatus: 'CANCELLED', toStatus: 'CONFIRMED', actor: 'DOCTOR' });
+    await expectInvalidTransition({
+      fromStatus: 'CANCELLED',
+      toStatus: 'CONFIRMED',
+      actor: 'DOCTOR',
+    });
   });
 
   it('rejects CANCELLED → COMPLETED with 409', async () => {
-    await expectInvalidTransition({ fromStatus: 'CANCELLED', toStatus: 'COMPLETED', actor: 'DOCTOR' });
+    await expectInvalidTransition({
+      fromStatus: 'CANCELLED',
+      toStatus: 'COMPLETED',
+      actor: 'DOCTOR',
+    });
   });
 
   it('rejects CANCELLED → CANCELLED with 409 (terminal state)', async () => {
-    await expectInvalidTransition({ fromStatus: 'CANCELLED', toStatus: 'CANCELLED', actor: 'PATIENT' });
+    await expectInvalidTransition({
+      fromStatus: 'CANCELLED',
+      toStatus: 'CANCELLED',
+      actor: 'PATIENT',
+    });
   });
 
   it('rejects PENDING → PENDING-style no-op requests via validator (400)', async () => {
@@ -719,7 +738,7 @@ describe('PATCH /api/v1/appointments/:id/status — invalid transitions', () => 
 });
 
 describe('PATCH /api/v1/appointments/:id/status — role and ownership rules', () => {
-  it("returns 403 when a PATIENT tries to confirm or complete", async () => {
+  it('returns 403 when a PATIENT tries to confirm or complete', async () => {
     const doctor = await createDoctorAccount(spec.id, 'Dr. RoleGuard');
     const patient = await createPatientAccount('Pat RoleGuard');
     const confirmed = await seedBookedAppointment({
@@ -886,7 +905,7 @@ describe('past appointments (Africa/Cairo clinic time)', () => {
     assert.equal(row.status, 'PENDING');
   });
 
-  it("blocks a patient from cancelling a past appointment", async () => {
+  it('blocks a patient from cancelling a past appointment', async () => {
     const doctor = await createDoctorAccount(spec.id, 'Dr. PastPatientCancel');
     const patient = await createPatientAccount('Pat PastCancel');
     const seeded = await seedBookedAppointment({
@@ -908,7 +927,7 @@ describe('past appointments (Africa/Cairo clinic time)', () => {
     assert.equal(slotRow.status, 'BOOKED', 'the past slot must stay booked');
   });
 
-  it("blocks a doctor from cancelling a past appointment", async () => {
+  it('blocks a doctor from cancelling a past appointment', async () => {
     const doctor = await createDoctorAccount(spec.id, 'Dr. PastDocCancel');
     const patient = await createPatientAccount('Pat PastDocCancel');
     const seeded = await seedBookedAppointment({

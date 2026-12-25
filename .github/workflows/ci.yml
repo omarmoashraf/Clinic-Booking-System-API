@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Lint, format and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    services:
+      # Throwaway database for this job only; never shared with dev or prod.
+      postgres:
+        image: postgres:16.16-alpine
+        env:
+          POSTGRES_USER: clinic_app
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U clinic_app"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      # Overrides the URL in .env.test (node --env-file never overrides
+      # variables that are already set). The name must end in _test.
+      DATABASE_URL: postgresql://clinic_app:ci_password@localhost:5432/clinic_booking_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        # postinstall runs `prisma generate`.
+        run: npm ci
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Check the exported OpenAPI contract is up to date
+        run: |
+          npm run export:docs
+          git diff --exit-code docs/openapi.json
+
+      - name: Check the Prisma schema matches the migrations
+        # Applies migrations to the CI database and diffs it against
+        # schema.prisma; any difference means a missing migration.
+        run: |
+          npx prisma migrate deploy
+          npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
+
+      - name: Test
+        # tests/global-setup.js creates the test database if needed and
+        # applies migrations before the suite runs.
+        run: npm test
+
+  docker:
+    name: Docker build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build runtime and migrate images
+        run: |
+          docker buildx build --target runtime --tag clinic-booking-api:ci --load .
+          docker buildx build --target migrate --tag clinic-booking-api-migrate:ci --load .

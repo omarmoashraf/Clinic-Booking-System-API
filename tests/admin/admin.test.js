@@ -3,11 +3,7 @@ import assert from 'node:assert/strict';
 import request from 'supertest';
 import app from '../../src/app.js';
 import { setupTestDatabase, teardownTestDatabase, prisma } from '../helpers/db.js';
-import {
-  createAdmin,
-  createAuthenticatedUser,
-  createSpecialty,
-} from '../helpers/auth.js';
+import { createAdmin, createAuthenticatedUser, createSpecialty } from '../helpers/auth.js';
 
 describe('Admin Module Endpoints', () => {
   before(async () => {
@@ -19,7 +15,7 @@ describe('Admin Module Endpoints', () => {
   describe('GET /api/v1/admin/users', () => {
     it('allows ADMIN to list all users with pagination and filtering', async () => {
       const admin = await createAdmin();
-      const patient = await createAuthenticatedUser({ role: 'PATIENT' });
+      await createAuthenticatedUser({ role: 'PATIENT' });
       const specialty = await createSpecialty();
       const doctor = await createAuthenticatedUser({ role: 'DOCTOR', specialtyId: specialty.id });
 

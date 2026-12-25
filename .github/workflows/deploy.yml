@@ -1,0 +1,138 @@
+name: Deploy
+
+# Production deployment to a Docker host over SSH (docs/adr/0007-ci-cd.md).
+#
+# Runs only on a version tag (v1.2.3) or a manual dispatch from main. The
+# `production` environment should be configured with required reviewers, so
+# every deployment needs an explicit approval in GitHub.
+#
+# Required configuration (Settings → Environments → production):
+#   secrets:   DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY, DEPLOY_KNOWN_HOSTS
+#   variables: DEPLOY_PATH (e.g. /opt/clinic-booking)
+# Images go to GitHub Container Registry with the built-in GITHUB_TOKEN.
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build and push images
+    needs: ci
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      api_image: ${{ steps.meta.outputs.api_image }}
+      migrate_image: ${{ steps.meta.outputs.migrate_image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        name: Compute image names and tag
+        # Images are always addressed by the immutable commit SHA; a release
+        # tag is pushed as an additional alias for humans.
+        run: |
+          repo="${GITHUB_REPOSITORY,,}"
+          {
+            echo "api_image=${REGISTRY}/${repo}"
+            echo "migrate_image=${REGISTRY}/${repo}-migrate"
+            echo "tag=sha-${GITHUB_SHA::12}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.api_image }}:${{ steps.meta.outputs.tag }}
+            ${{ github.ref_type == 'tag' && format('{0}:{1}', steps.meta.outputs.api_image, github.ref_name) || '' }}
+          cache-from: type=gha,scope=runtime
+          cache-to: type=gha,mode=max,scope=runtime
+
+      - name: Build and push migrate image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: migrate
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.migrate_image }}:${{ steps.meta.outputs.tag }}
+            ${{ github.ref_type == 'tag' && format('{0}:{1}', steps.meta.outputs.migrate_image, github.ref_name) || '' }}
+          cache-from: type=gha,scope=migrate
+          cache-to: type=gha,mode=max,scope=migrate
+
+  deploy:
+    name: Deploy to production
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: production
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check deployment configuration
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_PATH" ]; then
+            echo "::error::Deployment target not configured (DEPLOY_HOST secret / DEPLOY_PATH variable)."
+            exit 1
+          fi
+
+      - name: Configure SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          # Pinned host key: never trust-on-first-use in CI.
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Upload compose file and deploy script
+        env:
+          TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+        run: |
+          scp -i ~/.ssh/id_deploy compose.prod.yaml deploy/deploy.sh "$TARGET:$DEPLOY_PATH/"
+
+      - name: Deploy, verify health, roll back on failure
+        env:
+          TARGET: ${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          ssh -i ~/.ssh/id_deploy "$TARGET" \
+            "cd '$DEPLOY_PATH' && chmod +x deploy.sh && ./deploy.sh '$TAG'"
